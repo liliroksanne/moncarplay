@@ -398,7 +398,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             ).apply {
                 setMargins(dpToPx(6), 0, dpToPx(6), dpToPx(6))
             }
-            gravity = Gravity.END
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
         }
 
         val savedVoiceState = sharedPreferences.getBoolean("voice_enabled", true)
@@ -415,26 +415,16 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 sharedPreferences.edit().putBoolean("voice_enabled", isChecked).apply()
             }
         }
-        topControlsLayout.addView(Button(this).apply {
-            text = "Inicio Android"
-            isAllCaps = false
-            textSize = 11f
-            setOnClickListener {
+        val footerCyan = Color.rgb(0, 240, 255)
+        val footerPurple = Color.rgb(181, 55, 242)
+        val footerPink = Color.rgb(255, 42, 133)
+        val footerButtons = listOf(
+            monButton(this, "INICIO ANDROID", "Inicio Android", footerPurple) {
                 allowTemporaryExternalIntent = true
-                MonHome.enableHome(this@Skull)
-            }
-        })
-        topControlsLayout.addView(Button(this).apply {
-            text = "Elegir voz"
-            isAllCaps = false
-            textSize = 11f
-            setOnClickListener { showVoicePicker() }
-        })
-        topControlsLayout.addView(Button(this).apply {
-            text = "Escribir"
-            isAllCaps = false
-            textSize = 11f
-            setOnClickListener {
+                MonHome.enableHome(this)
+            },
+            monButton(this, "ELEGIR VOZ", "Elegir voz", footerCyan, ::showVoicePicker),
+            monButton(this, "ESCRIBIR", "Escribir", footerPurple) {
                 val open = messageBar.visibility != View.VISIBLE
                 messageBar.visibility = if (open) View.VISIBLE else View.GONE
                 if (open) {
@@ -447,7 +437,21 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                     hideKeyboard()
                 }
             }
-        })
+        )
+        footerButtons.forEach { button ->
+            button.setPadding(dpToPx(9), 0, dpToPx(9), 0)
+            topControlsLayout.addView(button, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dpToPx(44)
+            ).apply { marginEnd = dpToPx(6) })
+        }
+        ttsSwitch.apply {
+            text = "VOZ DE MON"
+            textSize = 11.5f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            background = monControlBackground(this@Skull, footerPink)
+            setPadding(dpToPx(8), 0, dpToPx(8), 0)
+            minHeight = dpToPx(44)
+        }
         topControlsLayout.addView(ttsSwitch)
 
         tvLastMessages = TextView(this).apply {
@@ -825,7 +829,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     private suspend fun nextTrackFact(track: android.net.Uri, title: String): String? {
         val facts = factsByTrack.get(track) ?: try {
             withContext(Dispatchers.IO) { albumArtwork.facts(track, title) }.also {
-                factsByTrack.put(track, it)
+                if (it.isNotEmpty()) factsByTrack.put(track, it)
             }
         } catch (cancelled: CancellationException) {
             throw cancelled

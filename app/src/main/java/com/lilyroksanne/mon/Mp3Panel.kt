@@ -558,30 +558,7 @@ internal class Mp3Panel(
         description: String,
         strokeColor: Int,
         action: () -> Unit
-    ) = Button(context).apply {
-        text = title
-        textSize = 11.5f
-        isAllCaps = false
-        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-        contentDescription = description
-        setTextColor(Color.WHITE)
-        background = GradientDrawable().apply {
-            cornerRadius = dp(6).toFloat()
-            color = ColorStateList(
-                arrayOf(intArrayOf(-android.R.attr.state_enabled), intArrayOf()),
-                intArrayOf(Color.rgb(20, 12, 32), Color.rgb(14, 7, 30))
-            )
-            setStroke(dp(1), strokeColor)
-        }
-        minWidth = 0
-        minimumWidth = 0
-        minHeight = 0
-        minimumHeight = 0
-        maxLines = 1
-        ellipsize = TextUtils.TruncateAt.END
-        setPadding(dp(4), 0, dp(4), 0)
-        setOnClickListener { action() }
-    }
+    ) = monButton(context, title, description, strokeColor, action)
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()
 

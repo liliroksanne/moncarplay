@@ -1,3 +1,9 @@
+import org.gradle.api.DefaultTask
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.tasks.InputFile
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.TaskAction
 import java.util.zip.ZipFile
 
 plugins {
@@ -14,8 +20,8 @@ android {
         applicationId = "com.lilyroksanne.mon"
         minSdk = 27
         targetSdk = 37
-        versionCode = 9
-        versionName = "2.10.0"
+        versionCode = 10
+        versionName = "2.10.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         
@@ -64,16 +70,26 @@ dependencies {
     androidTestImplementation(libs.androidx.junit)
 }
 
-val spanishSpeechModel = layout.projectDirectory.file("src/main/assets/vosk-es-0.42.zip").asFile
-val verifySpanishSpeechModel = tasks.register("verifySpanishSpeechModel") {
-    inputs.file(spanishSpeechModel)
-    doLast {
-        ZipFile(spanishSpeechModel).use { zip ->
+abstract class VerifySpanishSpeechModelTask : DefaultTask() {
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val modelZip: RegularFileProperty
+
+    @TaskAction
+    fun verify() {
+        val file = modelZip.get().asFile
+        ZipFile(file).use { zip ->
             check(zip.getEntry("vosk-model-small-es-0.42/am/final.mdl") != null &&
                 zip.getEntry("vosk-model-small-es-0.42/conf/model.conf") != null) {
                 "El modelo local de reconocimiento en español está incompleto."
             }
         }
     }
+}
+
+val verifySpanishSpeechModel = tasks.register<VerifySpanishSpeechModelTask>("verifySpanishSpeechModel") {
+    description = "Verifica la integridad del archivo zip del modelo de voz en español"
+    group = "verification"
+    modelZip.set(layout.projectDirectory.file("src/main/assets/vosk-es-0.42.zip"))
 }
 tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(verifySpanishSpeechModel) }

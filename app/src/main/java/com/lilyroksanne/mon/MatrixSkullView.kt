@@ -191,11 +191,7 @@ class MatrixSkullView @JvmOverloads constructor(
                 }
                 val drawable = ContextCompat.getDrawable(context, resId) ?: continue
                 val bmp = drawable.toBitmap()
-                val grayMap = try {
-                    buildGrayMap(bmp, targetCols, targetRows, charW, charH)
-                } finally {
-                    if (!bmp.isRecycled) bmp.recycle()
-                }
+                val grayMap = buildGrayMap(bmp, targetCols, targetRows, charW, charH)
                 cacheByResId[resId] = grayMap
                 result.add(grayMap)
             }
