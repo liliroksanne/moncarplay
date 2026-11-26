@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.SystemClock
+import com.lilyroksanne.mon.util.MonLogger
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -128,10 +129,12 @@ internal class AlbumArtwork(private val context: Context) {
     }
 
     suspend fun facts(track: Uri, fallbackTitle: String): List<String> {
+        MonLogger.i("AliceDatos", "Consultando MusicBrainz")
         val tags = readMetadata(track, fallbackTitle)
-        val records = recordingsFor(tags) ?: return emptyList()
+        val records = recordingsFor(tags, reportHttpError = true) ?: return emptyList()
         val matches = (0 until records.length()).mapNotNull { records.optJSONObject(it) }
             .filter { normalized(it.optString("title")) == normalized(tags.title) }
+        MonLogger.i("AliceDatos", "Resultados=${records.length()}; coincidencias=${matches.size}; artista informado=${tags.artist.isNotBlank()}")
         if (tags.artist.isBlank() && matches.map(::artistCredit).filter { it.isNotBlank() }.distinct().size > 1) {
             return emptyList()
         }
@@ -160,7 +163,7 @@ internal class AlbumArtwork(private val context: Context) {
         }.trim()
     }
 
-    private suspend fun recordingsFor(tags: Metadata): JSONArray? {
+    private suspend fun recordingsFor(tags: Metadata, reportHttpError: Boolean = false): JSONArray? {
         val query = buildString {
             append("recording:\"").append(quote(tags.title)).append('"')
             if (tags.artist.isNotBlank()) append(" AND artist:\"").append(quote(tags.artist)).append('"')
@@ -170,16 +173,16 @@ internal class AlbumArtwork(private val context: Context) {
             .appendQueryParameter("query", query)
             .appendQueryParameter("limit", "6")
             .build()
-        return musicBrainz(url.toString())?.let {
+        return musicBrainz(url.toString(), reportHttpError)?.let {
             JSONObject(it.toString(Charsets.UTF_8)).optJSONArray("recordings")
         }
     }
 
-    private suspend fun musicBrainz(address: String): ByteArray? = rateLimit.withLock {
+    private suspend fun musicBrainz(address: String, reportHttpError: Boolean = false): ByteArray? = rateLimit.withLock {
         val wait = 1_100L - (SystemClock.elapsedRealtime() - previousRequest)
         if (wait > 0) delay(wait)
         previousRequest = SystemClock.elapsedRealtime()
-        get(address, setOf("musicbrainz.org"), 512 * 1024)
+        get(address, setOf("musicbrainz.org"), 512 * 1024, reportHttpError)
     }
 
     private fun cover(kind: String, id: String): Bitmap? =
@@ -215,7 +218,11 @@ internal class AlbumArtwork(private val context: Context) {
         }
     }
 
-    private fun get(address: String, hosts: Set<String>, limit: Int): ByteArray? {
+    class CatalogUnavailable(val status: Int) : java.io.IOException("MusicBrainz HTTP $status")
+
+    private fun get(
+        address: String, hosts: Set<String>, limit: Int, reportHttpError: Boolean = false
+    ): ByteArray? {
         var url = URL(address)
         repeat(5) {
             if (url.protocol != "https" || url.userInfo != null ||
@@ -231,7 +238,11 @@ internal class AlbumArtwork(private val context: Context) {
                     val location = connection.getHeaderField("Location") ?: return null
                     url = URL(url, location.replaceFirst(Regex("^http://"), "https://"))
                 } else {
-                    if (status !in 200..299 || connection.contentLengthLong > limit) return null
+                    if (status !in 200..299) {
+                        if (reportHttpError) throw CatalogUnavailable(status)
+                        return null
+                    }
+                    if (connection.contentLengthLong > limit) return null
                     return connection.inputStream.use { input ->
                         val output = java.io.ByteArrayOutputStream()
                         val buffer = ByteArray(16 * 1024)

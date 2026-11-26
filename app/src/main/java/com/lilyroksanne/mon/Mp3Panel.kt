@@ -17,25 +17,25 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
-import android.widget.SeekBar
 import android.widget.TextView
-import androidx.appcompat.app.AlertDialog
 import java.util.Locale
 
 /**
  * Cyberpunk Left Panel optimized for low-RAM CarPlay head units:
- * - Album artwork rendered directly on the left panel with low-overdraw alpha (no extra scrim view)
+ * - Album artwork rendered directly on the left panel
  * - Large Linux console clock & date + Wi-Fi/BT/Vol/RAM header
- * - Track title + interactive song progress bar (SeekBar + mm:ss timers)
+ * - Track title + sleek CyberSliderView song progress bar (no bloated OEM SeekBar)
  * - Optimized 12-bar frequency visualizer
- * - Playback controls + Hablar button
+ * - Playback controls + EQ + sleek CyberSliderView volume bar + Shuffle + Hablar
  * - Bottom Drive background sync progress / error / success diagnostic bar
+ * - Cyberpunk-styled popups for EQ, Library, and Drive Diagnostics
  */
 internal class Mp3Panel(
     context: Context,
     private val music: LocalMp3Player,
     microphone: View,
     private val onPlayButtonTap: () -> Boolean,
+    onFactTap: () -> Unit,
     private val retrySync: () -> Unit,
     private val onMusicChanged: (Mp3Panel) -> Unit,
     addFiles: () -> Unit
@@ -59,6 +59,7 @@ internal class Mp3Panel(
             if (!panelActive) return
             updateTrackProgress()
             if (music.isActive) {
+                music.checkpointIfPlaying()
                 progressHandler.postDelayed(this, 500L)
             }
         }
@@ -66,7 +67,7 @@ internal class Mp3Panel(
 
     private val coverView = ImageView(context).apply {
         scaleType = ImageView.ScaleType.CENTER_CROP
-        alpha = 0.66f
+        alpha = 0.60f
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
         colorFilter = ColorMatrixColorFilter(
             floatArrayOf(
@@ -85,25 +86,28 @@ internal class Mp3Panel(
     private val statusHeader = CyberStatusHeader(context)
     private val visualizer = CyberVisualizerView(context)
 
+    private val factButton = cyberButton("DATO", "Buscar un dato de la rola", neonCyan, onFactTap)
     private val equalizerButton = cyberButton("EQ", "Abrir ecualizador", neonCyan, ::showEqualizer)
     private val shuffleButton = cyberButton("ALEATORIO", "Activar aleatorio", neonPurple) { music.toggleShuffle() }
-    private val volumeValue = label(11f, neonCyan).apply { text = "${music.volume}%" }
-    private val volumeBar = SeekBar(context).apply {
+    private val volumeValue = label(11f, neonCyan).apply {
+        text = "${music.volume}%"
+        minWidth = dp(34)
+        gravity = Gravity.END or Gravity.CENTER_VERTICAL
+    }
+    private val volumeBar = CyberSliderView(
+        context = context,
+        activeColor = neonMagenta,
+        thumbColor = neonCyan
+    ).apply {
         max = 100
         progress = music.volume
         contentDescription = "Volumen de la música"
-        progressTintList = ColorStateList.valueOf(neonCyan)
-        thumbTintList = ColorStateList.valueOf(neonMagenta)
-        setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(bar: SeekBar?, level: Int, fromUser: Boolean) {
-                if (fromUser) {
-                    music.setVolumeLevel(level)
-                    volumeValue.text = "$level%"
-                }
+        onChange = { level, fromUser ->
+            if (fromUser) {
+                music.setVolumeLevel(level)
+                volumeValue.text = "$level%"
             }
-            override fun onStartTrackingTouch(bar: SeekBar?) {}
-            override fun onStopTrackingTouch(bar: SeekBar?) {}
-        })
+        }
     }
 
     private val track = label(15f, Color.WHITE).apply {
@@ -117,39 +121,34 @@ internal class Mp3Panel(
         ellipsize = TextUtils.TruncateAt.END
     }
 
-    private val tvElapsed = label(10f, neonCyan).apply { text = "00:00" }
-    private val tvDuration = label(10f, Color.rgb(185, 165, 220)).apply { text = "00:00" }
-    private val trackSeekBar = SeekBar(context).apply {
+    private val tvElapsed = label(10.5f, neonCyan).apply { text = "00:00" }
+    private val tvDuration = label(10.5f, Color.rgb(185, 165, 220)).apply { text = "00:00" }
+    private val trackSeekBar = CyberSliderView(
+        context = context,
+        activeColor = neonCyan,
+        thumbColor = neonMagenta
+    ).apply {
         max = 1000
         progress = 0
-        progressTintList = ColorStateList.valueOf(neonCyan)
-        thumbTintList = ColorStateList.valueOf(neonMagenta)
-        progressBackgroundTintList = ColorStateList.valueOf(Color.argb(95, 181, 55, 242))
-        setPadding(dp(4), 0, dp(4), 0)
-        setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                if (fromUser) {
-                    val dur = music.durationMs
-                    if (dur > 0) {
-                        val targetMs = ((progress.toLong() * dur) / 1000L).toInt()
-                        tvElapsed.text = formatTime(targetMs)
-                    }
-                }
-            }
-
-            override fun onStartTrackingTouch(seekBar: SeekBar?) {
-                isUserSeeking = true
-            }
-
-            override fun onStopTrackingTouch(seekBar: SeekBar?) {
-                isUserSeeking = false
+        contentDescription = "Posición de la canción"
+        onStartDrag = { isUserSeeking = true }
+        onChange = { value, fromUser ->
+            if (fromUser) {
                 val dur = music.durationMs
-                if (dur > 0 && seekBar != null) {
-                    val targetMs = ((seekBar.progress.toLong() * dur) / 1000L).toInt()
-                    music.seekTo(targetMs)
+                if (dur > 0) {
+                    val targetMs = ((value.toLong() * dur) / 1000L).toInt()
+                    tvElapsed.text = formatTime(targetMs)
                 }
             }
-        })
+        }
+        onEndDrag = { value ->
+            isUserSeeking = false
+            val dur = music.durationMs
+            if (dur > 0) {
+                val targetMs = ((value.toLong() * dur) / 1000L).toInt()
+                music.seekTo(targetMs)
+            }
+        }
     }
 
     private val previous = cyberButton("⏮", "Pista anterior", neonCyan) { music.step(-1) }
@@ -207,13 +206,12 @@ internal class Mp3Panel(
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
         )
 
-        // 2. Track title & status
-        content.addView(
-            track,
-            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(6)
-            }
-        )
+        val trackRow = LinearLayout(context).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(track, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+            addView(factButton, LinearLayout.LayoutParams(dp(58), dp(34)))
+        }
+        content.addView(trackRow, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         content.addView(
             status,
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
@@ -221,14 +219,14 @@ internal class Mp3Panel(
             }
         )
 
-        // 3. Song playback progress line (SeekBar + mm:ss)
+        // 3. Sleek Cyberpunk Song Progress Line (custom CyberSliderView + mm:ss)
         val progressRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             addView(tvElapsed, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
             addView(
                 trackSeekBar,
-                LinearLayout.LayoutParams(0, dp(22), 1f).apply {
+                LinearLayout.LayoutParams(0, dp(28), 1f).apply {
                     marginStart = dp(4)
                     marginEnd = dp(4)
                 }
@@ -238,15 +236,15 @@ internal class Mp3Panel(
         content.addView(
             progressRow,
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(4)
+                topMargin = dp(2)
             }
         )
 
         // 4. Optimized 12-bar Cyberpunk Frequency Visualizer
         content.addView(
             visualizer,
-            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(36)).apply {
-                topMargin = dp(4)
+            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(34)).apply {
+                topMargin = dp(2)
                 bottomMargin = dp(2)
             }
         )
@@ -254,23 +252,44 @@ internal class Mp3Panel(
         previous.textSize = 19f
         toggle.textSize = 21f
         next.textSize = 19f
-        addRow(content, previous, toggle, next, height = 46)
-        addRow(content, addMp3Btn, library, equalizerButton, height = 40)
-        content.addView(LinearLayout(context).apply {
+        addRow(content, previous, toggle, next, height = 44)
+        addRow(content, addMp3Btn, library, equalizerButton, height = 38)
+
+        // Sleek Cyberpunk Volume Bar + Shuffle Row
+        val volRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(label(11f, neonCyan).apply { text = "VOL" })
-            addView(volumeBar, LinearLayout.LayoutParams(0, dp(48), 1f))
-            addView(volumeValue)
-            addView(shuffleButton, LinearLayout.LayoutParams(dp(84), dp(42)).apply {
-                marginStart = dp(6)
+            addView(label(11f, neonMagenta).apply {
+                text = "VOL"
+                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             })
-        }, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(48)))
+            addView(
+                volumeBar,
+                LinearLayout.LayoutParams(0, dp(34), 1f).apply {
+                    marginStart = dp(4)
+                    marginEnd = dp(4)
+                }
+            )
+            addView(volumeValue)
+            addView(
+                shuffleButton,
+                LinearLayout.LayoutParams(dp(84), dp(36)).apply {
+                    marginStart = dp(6)
+                }
+            )
+        }
+        content.addView(
+            volRow,
+            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(38)).apply {
+                topMargin = dp(4)
+            }
+        )
 
         // 5. Hablar voice button in the left panel
         content.addView(
             microphone,
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(6)
+                topMargin = dp(5)
             }
         )
 
@@ -315,16 +334,32 @@ internal class Mp3Panel(
 
     private fun showEqualizer() {
         val presets = MusicEqPreset.entries
-        AlertDialog.Builder(context)
-            .setTitle("Ecualizador")
-            .setSingleChoiceItems(presets.map { it.label }.toTypedArray(), presets.indexOf(music.eqPreset)) { _, choice ->
+        val descriptions = mapOf(
+            MusicEqPreset.FLAT to "Sin alteración de frecuencias",
+            MusicEqPreset.ROCK to "Graves firmes y agudos brillantes",
+            MusicEqPreset.HIGH_ENERGY to "Pegada fuerte en bajos y brillo",
+            MusicEqPreset.SYNTH_DARK to "Bajos profundos, agudos suaves",
+            MusicEqPreset.BASS to "Refuerzo extra en subgraves",
+            MusicEqPreset.VOICE to "Realce de medios y voces claras"
+        )
+        CyberDialogs.showChoiceDialog(
+            context = context,
+            title = "ECUALIZADOR :: AUDIO EQ",
+            options = presets.map { CyberDialogs.Option(it.label.uppercase(Locale.ROOT), descriptions[it]) },
+            initialSelected = presets.indexOf(music.eqPreset),
+            accent = neonCyan,
+            onSelectionChanged = { choice ->
                 music.chooseEqualizer(presets[choice])
-                if (music.eqFailed) android.widget.Toast.makeText(
-                    context, "El estéreo no ofrece ecualizador para esta salida.", android.widget.Toast.LENGTH_LONG
-                ).show()
-            }
-            .setPositiveButton("Listo", null)
-            .show()
+                if (music.eqFailed) {
+                    android.widget.Toast.makeText(
+                        context,
+                        "El estéreo no ofrece ecualizador para esta salida.",
+                        android.widget.Toast.LENGTH_LONG
+                    ).show()
+                }
+            },
+            actions = listOf(CyberDialogs.Action("LISTO", neonMagenta))
+        )
     }
 
     fun setArtwork(bitmap: Bitmap?) {
@@ -440,64 +475,85 @@ internal class Mp3Panel(
                 sync.logs.takeLast(12).forEach { appendLine(it) }
             }
         }.trim()
-        AlertDialog.Builder(context)
-            .setTitle("DRIVE // DIAGNÓSTICO")
-            .setMessage(detail)
-            .setPositiveButton("Revisar ahora") { _, _ -> retrySync() }
-            .setNegativeButton("Cerrar", null)
-            .show()
+        CyberDialogs.showMessageDialog(
+            context = context,
+            title = "DRIVE // DIAGNÓSTICO",
+            message = detail,
+            accent = neonCyan,
+            actions = listOf(
+                CyberDialogs.Action("CERRAR", neonPurple),
+                CyberDialogs.Action("REVISAR AHORA", neonCyan) { retrySync() }
+            )
+        )
     }
 
     private fun showLibrary() {
         val genres = music.genres
-        AlertDialog.Builder(context)
-            .setTitle("Biblioteca de música")
-            .setItems((listOf("Todas las rolas") + genres).toTypedArray()) { _, choice ->
+        val labels = listOf("Todas las rolas") + genres
+        CyberDialogs.showChoiceDialog(
+            context = context,
+            title = "BIBLIOTECA DE MÚSICA",
+            options = labels.map { CyberDialogs.Option(it) },
+            accent = neonPurple,
+            onItemInstantClick = { choice, dialog ->
+                dialog.dismiss()
                 showTracks(genres.getOrNull(choice - 1))
-            }
-            .setNeutralButton("Editar género") { _, _ -> chooseTrackToEdit() }
-            .setNegativeButton("Cerrar", null)
-            .show()
+            },
+            actions = listOf(
+                CyberDialogs.Action("EDITAR GÉNERO", neonCyan) { chooseTrackToEdit() },
+                CyberDialogs.Action("CERRAR", neonMagenta)
+            )
+        )
     }
 
     private fun showTracks(genre: String?) {
         val tracks = music.entries(genre)
-        AlertDialog.Builder(context)
-            .setTitle(genre ?: "Todas las rolas")
-            .setItems(tracks.map { it.title }.toTypedArray()) { _, choice ->
+        CyberDialogs.showChoiceDialog(
+            context = context,
+            title = genre ?: "TODAS LAS ROLAS",
+            options = tracks.map { CyberDialogs.Option(it.title, it.genre) },
+            accent = neonCyan,
+            onItemInstantClick = { choice, dialog ->
+                dialog.dismiss()
                 music.select(tracks[choice].position, genre)
-            }
-            .setNegativeButton("Volver") { _, _ -> showLibrary() }
-            .show()
+            },
+            actions = listOf(
+                CyberDialogs.Action("VOLVER", neonPurple) { showLibrary() },
+                CyberDialogs.Action("CERRAR", neonMagenta)
+            )
+        )
     }
 
     private fun chooseTrackToEdit() {
         val tracks = music.entries(null)
-        AlertDialog.Builder(context)
-            .setTitle("Elige una rola")
-            .setItems(tracks.map { "${it.title} · ${it.genre}" }.toTypedArray()) { _, choice ->
+        CyberDialogs.showChoiceDialog(
+            context = context,
+            title = "ELIGE UNA ROLA",
+            options = tracks.map { CyberDialogs.Option(it.title, it.genre) },
+            accent = neonPurple,
+            onItemInstantClick = { choice, dialog ->
+                dialog.dismiss()
                 editGenre(tracks[choice])
-            }
-            .setNegativeButton("Volver") { _, _ -> showLibrary() }
-            .show()
+            },
+            actions = listOf(
+                CyberDialogs.Action("VOLVER", neonCyan) { showLibrary() }
+            )
+        )
     }
 
     private fun editGenre(entry: LocalMp3Player.LibraryEntry) {
-        val editor = android.widget.EditText(context).apply {
-            isSingleLine = true
-            hint = "Género"
-            setText(entry.genre)
-            selectAll()
-        }
-        AlertDialog.Builder(context)
-            .setTitle(entry.title)
-            .setView(editor)
-            .setPositiveButton("Guardar") { _, _ ->
-                music.setGenre(entry.position, editor.text.toString())
+        CyberDialogs.showInputDialog(
+            context = context,
+            title = entry.title,
+            initialValue = entry.genre,
+            hint = "Género",
+            accent = neonCyan,
+            onSave = { value ->
+                music.setGenre(entry.position, value)
                 showLibrary()
-            }
-            .setNegativeButton("Cancelar") { _, _ -> showLibrary() }
-            .show()
+            },
+            onCancel = { showLibrary() }
+        )
     }
 
     private fun refresh() {
@@ -516,6 +572,9 @@ internal class Mp3Panel(
         toggle.text = if (music.isActive) "Ⅱ" else "▶"
         toggle.contentDescription = if (music.isActive) "Pausar" else "Reproducir"
 
+        volumeBar.progress = music.volume
+        volumeValue.text = "${music.volume}%"
+
         updateTrackProgress()
         progressHandler.removeCallbacks(progressTicker)
         if (panelActive && music.isActive) {
@@ -523,8 +582,9 @@ internal class Mp3Panel(
         }
 
         visualizer.updateAudioState(music.isActive, music.audioSessionId)
+        factButton.isEnabled = music.currentUri != null
         equalizerButton.text = if (music.eqPreset == MusicEqPreset.FLAT) "EQ" else "EQ · ON"
-        shuffleButton.text = if (music.shuffle) "ALEATORIO ✓" else "ALEATORIO"
+        shuffleButton.text = if (music.shuffle) "ALEAT. ✓" else "ALEATORIO"
         shuffleButton.contentDescription = if (music.shuffle) "Desactivar aleatorio" else "Activar aleatorio"
         onMusicChanged(this)
     }

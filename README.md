@@ -1,6 +1,6 @@
 # Mon para estéreo Android
 
-Mon es un copiloto con chat local, avatar Matrix y reproductor de MP3. En horizontal, la música queda a la izquierda y el avatar a la derecha. El botón grande **Hablar**, en el panel izquierdo, transcribe una frase y la envía al chat. **Voz de Mon** activa la respuesta hablada. Ambos usan los servicios instalados en el equipo y funcionan en español cuando esos servicios están disponibles.
+Mon incluye a Alice, un copiloto con chat local, avatar Matrix y reproductor de MP3. En horizontal, la música queda a la izquierda y el avatar a la derecha. El botón grande **Hablar**, en el panel izquierdo, transcribe una frase y la envía al chat. **Voz de Alice** activa la respuesta hablada. Ambos usan los servicios instalados en el equipo y funcionan en español cuando esos servicios están disponibles.
 
 ## Pasar rolas por Bluetooth
 
@@ -39,9 +39,13 @@ Las portadas se buscan en MusicBrainz y Cover Art Archive. Si no hay portada, Mo
 
 ## Datos de la canción y ecualizador
 
-Mientras se reproduce música, Mon intenta contar un dato verificado de MusicBrainz cada minuto en modo de prueba, si tiene Internet y está abierta. También acepta «dame un facto de la rola». El teclado queda oculto hasta pulsar **Escribir**.
+Con Mon abierta y música sonando, los datos de MusicBrainz se espacian. La primera comprobación ocurre a los 20 segundos. Si la consulta está aplazada, se vuelve a comprobar cada 30 segundos. Después de una consulta se esperan 12 minutos, sin anunciar automáticamente más de un dato por rola en la sesión. Busca AliceDatos en Logcat para ver aplazamientos, consultas y datos encontrados. Toca **DATO** al lado del título o di «Alice, dame un dato de la rola». La consulta está en `AlbumArtwork.facts()` y sus avisos en `Skull.requestTrackFact()`. El teclado queda oculto hasta pulsar **Escribir**.
 
 Pulsa **EQ** en el reproductor para elegir Plano, Rock, High Energy, Synth Dark, Graves o Voces. **Elegir voz** permite probar y guardar una voz de español del motor instalado.
+
+## Estado entre actualizaciones
+
+Mon migra la configuración de voz, ecualizador, volumen, aleatorio, última rola y ciudad a SQLite. Al actualizar sobre la instalación existente conserva esas opciones y la posición disponible. Configura la ciudad una vez diciendo «clima en [ciudad]» para que Mon pueda dar la temperatura al saludar si hay Internet.
 
 ## Compilación
 

@@ -10,6 +10,8 @@ import android.media.audiofx.Equalizer
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import com.lilyroksanne.mon.util.MonLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -20,7 +22,8 @@ import org.json.JSONObject
 
 internal class LocalMp3Player(
     private val context: Context,
-    private val preferences: SharedPreferences
+    private val preferences: SharedPreferences,
+    private val state: MonStateStore
 ) {
     private data class Track(val uri: Uri, val title: String, val genre: String)
     data class LibraryEntry(val position: Int, val title: String, val genre: String)
@@ -39,18 +42,22 @@ internal class LocalMp3Player(
     private var index = 0
     private var player: MediaPlayer? = null
     private var equalizer: Equalizer? = null
-    var eqPreset = MusicEqPreset.entries.firstOrNull { it.name == preferences.getString("eqPreset", null) }
+    var eqPreset = MusicEqPreset.entries.firstOrNull { it.name == state.get("eqPreset") }
         ?: MusicEqPreset.FLAT
         private set
     var eqFailed = false
         private set
     private var ready = false
     private var playWhenReady = false
-    var volume: Int = preferences.getInt("volume", 100).coerceIn(0, 100)
+    private var pendingPositionMs = 0
+    private var previousCheckpoint = 0L
+    private var restored = false
+    var volume: Int = state.int("volume", 100).coerceIn(0, 100)
         private set
-    var shuffle: Boolean = preferences.getBoolean("shuffle", false)
+    var shuffle: Boolean = state.bool("shuffle", false)
         private set
     private var speechDucking = false
+    private var micDucking = false
     private val shuffled = mutableListOf<Int>()
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val audioAttributes = AudioAttributes.Builder()
@@ -61,7 +68,7 @@ internal class LocalMp3Player(
         .setAudioAttributes(audioAttributes)
         .setWillPauseWhenDucked(true)
         .setOnAudioFocusChangeListener { change ->
-            if (change == AudioManager.AUDIOFOCUS_LOSS || (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT && !speechDucking)) {
+            if (change == AudioManager.AUDIOFOCUS_LOSS || (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT && !speechDucking && !micDucking)) {
                 runOnMain { pause() }
             }
         }
@@ -87,6 +94,7 @@ internal class LocalMp3Player(
         val maxDuration = durationMs
         val target = if (maxDuration > 0) positionMs.coerceIn(0, maxDuration) else positionMs.coerceAtLeast(0)
         runCatching { player?.seekTo(target) }
+        checkpointPlayback(target)
     }
 
     init {
@@ -102,7 +110,10 @@ internal class LocalMp3Player(
         }
         drive.savedTracks().forEach(::addDownloadInternal)
         drive.index.registerOnSharedPreferenceChangeListener(driveUpdates)
-        index = preferences.getInt("index", 0).coerceIn(0, library.lastIndex.coerceAtLeast(0))
+        val storedUri = state.playback()?.uri
+        val savedPosition = library.indexOfFirst { it.uri.toString() == storedUri }
+        index = if (savedPosition >= 0) savedPosition
+            else preferences.getInt("index", 0).coerceIn(0, library.lastIndex.coerceAtLeast(0))
     }
 
     private fun runOnMain(block: () -> Unit) {
@@ -201,7 +212,7 @@ internal class LocalMp3Player(
 
     fun setVolumeLevel(value: Int) {
         volume = value.coerceIn(0, 100)
-        preferences.edit().putInt("volume", volume).apply()
+        state.put("volume", volume.toString())
         applyVolume()
     }
 
@@ -210,15 +221,25 @@ internal class LocalMp3Player(
         applyVolume()
     }
 
+    fun setMicDucking(enabled: Boolean) {
+        micDucking = enabled
+        applyVolume()
+    }
+
     private fun applyVolume() {
-        val level = (volume / 100f) * if (speechDucking) 0.18f else 1f
+        val factor = when {
+            micDucking -> 0.06f
+            speechDucking -> 0.18f
+            else -> 1f
+        }
+        val level = (volume / 100f) * factor
         if (ready) runCatching { player?.setVolume(level, level) }
     }
 
     fun toggleShuffle() {
         shuffle = !shuffle
         shuffled.clear()
-        preferences.edit().putBoolean("shuffle", shuffle).apply()
+        state.put("shuffle", shuffle.toString())
         notifyChanged()
     }
 
@@ -244,23 +265,54 @@ internal class LocalMp3Player(
         } else {
             playWhenReady = true
             if (ready) start(current)
+            checkpointPlayback()
             notifyChanged()
         }
     }
 
-    fun pause() {
+    fun resumeSavedPlayback() {
+        if (restored) return
+        restored = true
+        val previous = state.playback() ?: return
+        val position = library.indexOfFirst { it.uri.toString() == previous.uri }
+        if (position >= 0) load(position, previous.positionMs, previous.playing)
+    }
+
+    fun checkpointIfPlaying() {
+        if (playWhenReady && SystemClock.elapsedRealtime() - previousCheckpoint >= 12_000) checkpointPlayback()
+    }
+
+    private fun checkpointPlayback(position: Int = if (ready) currentPositionMs else pendingPositionMs) {
+        val uri = currentUri ?: return
+        previousCheckpoint = SystemClock.elapsedRealtime()
+        state.storePlayback(uri.toString(), position, playWhenReady)
+    }
+
+    fun pauseForBackground() {
+        if (playWhenReady) {
+            checkpointPlayback()
+            restored = false
+        }
+        pause(save = false)
+    }
+
+    fun pause(save: Boolean = true) {
         playWhenReady = false
         if (ready) runCatching { player?.pause() }
+        if (save) checkpointPlayback()
         audioManager.abandonAudioFocusRequest(focusRequest)
         notifyChanged()
     }
 
-    private fun load(position: Int) {
+    private fun load(position: Int, resumeMs: Int = 0, autoPlay: Boolean = true) {
+        MonLogger.d("Mp3Player", "Cargando pista: índice=$position, posiciónMs=$resumeMs, reproducir=$autoPlay")
         releasePlayer()
         index = position
         preferences.edit().putInt("index", index).apply()
         error = null
-        playWhenReady = true
+        playWhenReady = autoPlay
+        pendingPositionMs = resumeMs
+        checkpointPlayback()
         val next = MediaPlayer()
         player = next
         try {
@@ -271,6 +323,7 @@ internal class LocalMp3Player(
                     ready = true
                     applyVolume()
                     applyEqualizer()
+                    if (pendingPositionMs > 0) it.seekTo(pendingPositionMs.coerceAtMost(durationMs))
                     if (playWhenReady) start(it)
                     notifyChanged()
                 }
@@ -287,7 +340,8 @@ internal class LocalMp3Player(
                     load(after.position)
                 } else {
                     it.seekTo(0)
-                    pause()
+                    pause(save = false)
+                    checkpointPlayback(0)
                 }
             }
             next.setOnErrorListener { source, _, _ ->
@@ -302,8 +356,9 @@ internal class LocalMp3Player(
     }
 
     fun chooseEqualizer(preset: MusicEqPreset) {
+        MonLogger.i("Mp3Player", "Ecualizador seleccionado: ${preset.name}")
         eqPreset = preset
-        preferences.edit().putString("eqPreset", preset.name).apply()
+        state.put("eqPreset", preset.name)
         applyEqualizer()
         notifyChanged()
     }
@@ -337,6 +392,7 @@ internal class LocalMp3Player(
     }
 
     private fun reportError(message: String) {
+        MonLogger.w("Mp3Player", message)
         releasePlayer()
         error = message
         notifyChanged()

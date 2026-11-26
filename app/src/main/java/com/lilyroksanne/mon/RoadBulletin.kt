@@ -18,9 +18,8 @@ internal fun hasOnlineConnection(context: Context): Boolean {
         ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
 }
 
-internal class RoadBulletin(context: Context) {
-    private val preferences = context.getSharedPreferences("MonBulletin", Context.MODE_PRIVATE)
-    val city: String? get() = preferences.getString("weatherCity", null)
+internal class RoadBulletin(private val state: MonStateStore) {
+    val city: String? get() = state.get("weatherCity")
 
     fun weather(query: String?): String {
         val name = query ?: city ?: return "Dime «clima en» y el nombre de tu ciudad."
@@ -38,7 +37,7 @@ internal class RoadBulletin(context: Context) {
             .appendQueryParameter("current", "temperature_2m,weather_code")
             .appendQueryParameter("timezone", "auto").build()
         val current = JSONObject(fetch(forecast.toString())).getJSONObject("current")
-        if (query != null) preferences.edit().putString("weatherCity", name).apply()
+        if (query != null) state.put("weatherCity", name)
         val temperature = current.getDouble("temperature_2m").roundToInt()
         val condition = when (current.getInt("weather_code")) {
             0 -> "cielo despejado"

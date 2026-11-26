@@ -38,6 +38,7 @@ internal class DriveSyncJob : JobService() {
     }
 
     override fun onStopJob(params: JobParameters): Boolean {
+        MonLogger.i("DriveSyncJob", "Android interrumpió el trabajo ${params.jobId}")
         running.remove(params.jobId)?.cancel()
         return true
     }

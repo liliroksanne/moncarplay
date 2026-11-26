@@ -121,7 +121,7 @@ class MatrixDialogueBox @JvmOverloads constructor(
         try {
             typingAudioTrack?.setVolume(typingVolume)
         } catch (e: Exception) {
-            e.printStackTrace()
+            MonLogger.e(TAG, "No se pudo ajustar el volumen del tecleo", e)
         }
     }
 

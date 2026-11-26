@@ -21,6 +21,7 @@ import java.util.Locale
  * Añade colores dinámicos en Logcat según la clase que emite el log.
  */
 object MonLogger {
+    const val ENABLED = true
     private const val GLOBAL_TAG = "MonLog"
     private var logFile: File? = null
     private var appContext: Context? = null
@@ -68,6 +69,7 @@ object MonLogger {
      * Inicializa el logger para que cree la estructura por día y por corrida.
      */
     fun init(context: Context) {
+        if (!ENABLED) return
         appContext = context.applicationContext
 
         val now = Date()
@@ -98,6 +100,7 @@ object MonLogger {
     }
 
     fun setCustomLogFolder(uriString: String) {
+        if (!ENABLED) return
         try {
             customFolderUri = Uri.parse(uriString)
             d("MonLogger", "Carpeta SAF de logs establecida: $uriString")
@@ -159,24 +162,28 @@ object MonLogger {
     }
 
     fun d(className: String, message: String) {
+        if (!ENABLED) return
         val color = getColorForClass(className)
         Log.d(GLOBAL_TAG, "$color[$className] $message$ANSI_RESET")
         // Omitimos escribir DEBUG a disco para ahorrar RAM, corrutinas y I/O en estéreos CarPlay
     }
 
     fun w(className: String, message: String) {
+        if (!ENABLED) return
         val color = getColorForClass(className)
         Log.w(GLOBAL_TAG, "$color[$className] $message$ANSI_RESET")
         writeToFile("WARNING", className, message)
     }
 
     fun i(className: String, message: String) {
+        if (!ENABLED) return
         val color = getColorForClass(className)
         Log.i(GLOBAL_TAG, "$color[$className] $message$ANSI_RESET")
         writeToFile("INFO", className, message)
     }
 
     fun e(className: String, message: String, throwable: Throwable? = null) {
+        if (!ENABLED) return
         val color = getColorForClass(className)
         if (throwable != null) {
             Log.e(GLOBAL_TAG, "$color[$className] $message$ANSI_RESET", throwable)

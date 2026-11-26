@@ -47,9 +47,11 @@ internal class MusicDownloads(private val context: Context, private val network:
         if (!syncLock.tryLock()) return true
         try {
             report.searching()
+            MonLogger.i("DriveMusic", "Consultando carpeta pública")
             val allFiles = listFiles()
             val files = allFiles.filter { savedTrack(FILE_PREFIX + it.id) == null }
             report.foundSummary(allFiles.size, files.size)
+            MonLogger.i("DriveMusic", "Archivos encontrados=${allFiles.size}; pendientes=${files.size}")
 
             var complete = true
             for ((idx, file) in files.withIndex()) {
@@ -58,6 +60,7 @@ internal class MusicDownloads(private val context: Context, private val network:
                 try {
                     val saved = download(file) { pct, bytes -> report.progress(pct, bytes) }
                     if (saved.added) report.downloaded(saved.title)
+                    if (saved.added) MonLogger.i("DriveMusic", "Descarga guardada ${idx + 1}/${files.size}: ${saved.title}")
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
@@ -71,6 +74,7 @@ internal class MusicDownloads(private val context: Context, private val network:
             return complete
         } catch (cancelled: CancellationException) {
             report.waitingAfterInterruption()
+            MonLogger.i("DriveMusic", "Sincronización interrumpida")
             throw cancelled
         } catch (error: Exception) {
             report.failure("Google Drive", error)

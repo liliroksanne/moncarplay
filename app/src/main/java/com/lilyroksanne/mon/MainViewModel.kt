@@ -7,11 +7,13 @@ import com.lilyroksanne.mon.data.db.MemoryRepository
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     val memoryRepo = MemoryRepository(application)
-    internal val music = LocalMp3Player(
-        application, application.getSharedPreferences("MonMp3", Context.MODE_PRIVATE)
-    )
+    internal val state = MonStateStore.get(application)
+    private val player = lazy {
+        LocalMp3Player(application, application.getSharedPreferences("MonMp3", Context.MODE_PRIVATE), state)
+    }
+    internal val music by player
 
     override fun onCleared() {
-        music.close()
+        if (player.isInitialized()) music.close()
     }
 }

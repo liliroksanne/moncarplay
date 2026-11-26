@@ -19,7 +19,7 @@ internal object RoadChat {
     }
 
     private val download = Regex(
-        """^[¿¡\s]*(?:(?:oye|o[ií]|hey|mon)[,:\s]+)*(?:descarga(?:me)?|desc[aá]rgame|baja(?:me)?|b[aá]jame)(?=\s|[.!?]|$)\s*""",
+        """^[¿¡\s]*(?:(?:oye|o[ií]|hey|alice|mon)[,:\s]+)*(?:descarga(?:me)?|desc[aá]rgame|baja(?:me)?|b[aá]jame)(?=\s|[.!?]|$)\s*""",
         RegexOption.IGNORE_CASE
     )
     private val songPrefix = Regex(
@@ -47,16 +47,16 @@ internal object RoadChat {
             .replace(Regex("\\p{M}+"), "")
             .replace(Regex("[^a-z0-9]+"), " ")
             .trim()
-            .removePrefix("mon ")
+            .removePrefix("alice ").removePrefix("mon ")
 
     private val clock = Regex("(?:(?:dime|sabes) )?(?:que hora es|la hora|hora)(?: por favor)?")
 
     private val conversations = listOf(
         Regex("\\b(quien eres|como te llamas|presentate)\\b") to listOf(
-            "Soy Mon. Tú llevas el volante, yo pongo la música.",
-            "Mon, tu copiloto de cabecera. Mi cinturón es virtual.",
-            "Me llamo Mon. Mi especialidad es hacerle compañía a Lily.",
-            "Soy la voz del tablero. Antes de que preguntes, sí, también tengo buen gusto musical."
+            "Soy Alice. Tú llevas el volante, yo pongo la música.",
+            "Alice, tu copiloto de cabecera. Mi cinturón es virtual.",
+            "Me llamo Alice. Mi especialidad es hacerle compañía a Lily.",
+            "Soy Alice, la voz del tablero. Antes de que preguntes, sí, también tengo buen gusto musical."
         ),
         Regex("\\b(eres kitt|auto increible|coche fantastico|modo turbo|turbo boost)\\b") to listOf(
             "Mi botón de turbo cambia de canción. ¿Quieres probarlo?",
@@ -77,7 +77,7 @@ internal object RoadChat {
             "Aquí sigo, de copiloto en el turno de noche."
         ),
         Regex("\\b(hola|buenas|buenos dias|buenas tardes|que onda|que tal)\\b") to listOf(
-            "Hola, Lily. Mon lista para rodar.",
+            "Hola, Lily. Alice lista para rodar.",
             "Qué onda, Lily. Ya llegué al asiento de copiloto.",
             "Hola. ¿Arrancamos con una buena rola?",
             "Presente, Lily. Qué gusto compartir tablero otra vez.",
@@ -137,11 +137,30 @@ internal object RoadChat {
         )
     )
 
+    fun wantsNowPlaying(input: String): Boolean = withoutName(input) in setOf(
+        "que suena", "que rola suena", "que cancion es", "cual es esta rola", "que estamos escuchando"
+    )
+
+    fun startupLine(): String = startupLines.random()
+
+    private val startupLines = listOf(
+        "Hola, Lily. Aquí Alice, lista para salir.",
+        "Buenos rumbos, Lily. Ya estoy en el tablero.",
+        "Qué gusto verte. Tú manejas, yo pongo la música.",
+        "Alice lista. Que suene la primera rola.",
+        "Volviste, Lily. Tengo tu biblioteca a la mano."
+    )
+
     private val idleLines = listOf(
+        "La música sigue. Si quieres cambiar el ambiente, dime «otra rola».",
+        "Todo tranquilo en el tablero. Aquí estoy si me necesitas.",
+        "A veces la mejor parte del viaje es la canción que no planeabas escuchar.",
+        "Me quedo por aquí, Lily. Tú sigue a tu ritmo.",
+        "Tablero listo, batería del copiloto en modo buen humor.",
         "Lily, el tablero sigue despierto. ¿Todo bien por ahí?",
         "Aquí tu copiloto. La siguiente rola queda a tu elección.",
         "Un saludo desde el tablero, Lily. Sigue disfrutando el camino.",
-        "Parte de Mon. Música lista y copiloto presente.",
+        "Parte de Alice. Música lista y copiloto presente.",
         "Este viaje pide un buen coro, Lily.",
         "Si la rola está buena, también se vale repetirla."
     )

@@ -5,7 +5,6 @@ import android.app.KeyguardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
@@ -13,6 +12,8 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -114,18 +115,23 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     private lateinit var ttsSwitch: Switch
     private lateinit var micButton: Button
 
-    private lateinit var sharedPreferences: SharedPreferences
     private val timestampFormat = SimpleDateFormat("yyMMdd-HHmmss", Locale.US)
 
     private val femaleVoicePattern = Regex(
-        """(?:^|[^a-z])(?:female|femenina|woman|chica|paulina|angelica|sofia|lucia|helena|sabina|marisol|esperanza|sfb|esf|eef)(?=$|[^a-z])"""
+        """(?:^|[^a-z])(?:female|femenin[ao]?|woman|girl|chica|mujer|monica|paulina|angelica|sofia|lucia|helena|sabina|marisol|esperanza|carmen|conchita|penelope|lupe|mia|paloma|elena|isabela|laura|valeria|sara|dalia|sfb|esf|fsc|eea|eef|eec)(?=$|[^a-z])"""
     )
+    private val maleVoicePattern = Regex(
+        """(?:^|[^a-z])(?:male|masculin[ao]?|hombre|man|jorge|diego|carlos|juan|enrique|miguel|alvaro|raul|pablo|esd|esc|eed|eeb|edm)(?=$|[^a-z])"""
+    )
+
     private var tts: TextToSpeech? = null
     private var isTtsReady = false
+    private var cachedSpanishVoices: List<Voice> = emptyList()
     private var pendingStartupSpeech: String? = null
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var offlineSpeechJob: Job? = null
+    private var offlineWarmupJob: Job? = null
     private var bootJob: Job? = null
     private var activeUtteranceId: String? = null
     private var unlockAfterUtterance = false
@@ -141,17 +147,21 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var artworkJob: Job? = null
     private var bulletinJob: Job? = null
     private var factJob: Job? = null
+    private var greetingJob: Job? = null
+    private var greetedThisSession = false
+    private var lastSpokenAt = 0L
+    private val automaticallyAnnounced = android.util.LruCache<android.net.Uri, Boolean>(32)
     private lateinit var messageBar: LinearLayout
     private val albumArtwork by lazy { AlbumArtwork(applicationContext) }
     private val factsByTrack = object : android.util.LruCache<android.net.Uri, List<String>>(16) {}
     private val lastFactIndex = object : android.util.LruCache<android.net.Uri, Int>(16) {}
     private val factCommand = Regex(
-        """^(?:mon[, ]+)?(?:(?:dame|dime|cu[eé]ntame)\s+)?(?:un\s+)?(?:factos?|datos?|curiosidad)(?:\s+(?:de|sobre)\s+(?:la\s+)?(?:rola|canci[oó]n|pista))?[?!.]*$""",
+        """^(?:(?:alice|mon)[, ]+)?(?:(?:dame|dime|cu[eé]ntame)\s+)?(?:un\s+)?(?:factos?|datos?|curiosidad)(?:\s+(?:de|sobre)\s+(?:la\s+)?(?:rola|canci[oó]n|pista))?[?!.]*$""",
         RegexOption.IGNORE_CASE
     )
-    private val bulletin by lazy { RoadBulletin(applicationContext) }
-    private val weatherCommand = Regex("""^(?:mon[, ]+)?clima(?:\s+en\s+(.+?))?[?!.]*$""", RegexOption.IGNORE_CASE)
-    private val newsCommand = Regex("""^(?:mon[, ]+)?(?:dame\s+las\s+|las\s+)?(?:noticias|titulares)[?!.]*$""", RegexOption.IGNORE_CASE)
+    private val bulletin by lazy { RoadBulletin(viewModel.state) }
+    private val weatherCommand = Regex("""^(?:(?:alice|mon)[, ]+)?clima(?:\s+en\s+(.+?))?[?!.]*$""", RegexOption.IGNORE_CASE)
+    private val newsCommand = Regex("""^(?:(?:alice|mon)[, ]+)?(?:dame\s+las\s+|las\s+)?(?:noticias|titulares)[?!.]*$""", RegexOption.IGNORE_CASE)
     private var isAppInForeground = false
     private var isWideLayout = true
     private var isBootComplete = false
@@ -189,14 +199,16 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         configureLockscreenAndFullscreen()
         registerBackBlocker()
 
-        sharedPreferences = getSharedPreferences("MonPrefs", Context.MODE_PRIVATE)
+
+        // Start binding TTS IMMEDIATELY at launch (in parallel with the boot screen) so voice loads way faster!
+        tts = TextToSpeech(applicationContext, this)
 
         // Show the lightweight Linux boot terminal IMMEDIATELY so CarPlay NEVER renders a black screen
         screenContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.rgb(4, 3, 10))
         }
         val boot = CyberBootOverlay(this).apply {
-            pushStep(8, "[ 0.05 ] Iniciando Mon...")
+            pushStep(8, "[ 0.05 ] Iniciando Mon + motor de voz...")
             if (MonHome.isDefault(this@Skull)) {
                 addRecoveryButton {
                     bootJob?.cancel()
@@ -218,41 +230,49 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         // Phased boot initialization keeps the main thread responsive on limited 2-4GB CarPlay units
         bootJob = lifecycleScope.launch {
-            delay(180L)
-            boot.pushStep(20, "[ 0.22 ] [ OK ] Preparando subsistema de logs y memoria...")
+            delay(140L)
+            boot.pushStep(22, "[ 0.20 ] [ OK ] Preparando subsistema de logs y memoria...")
             withContext(Dispatchers.IO) { MonLogger.init(this@Skull) }
 
-            delay(220L)
-            boot.pushStep(38, "[ 0.45 ] [ OK ] Construyendo interfaz Cyberpunk + audio...")
+            delay(180L)
+            boot.pushStep(42, "[ 0.42 ] [ OK ] Construyendo interfaz Cyberpunk + audio...")
+            viewModel.state.load()
             buildMainDashboard(savedInstanceState == null)
 
-            delay(240L)
-            boot.pushStep(58, "[ 0.72 ] Preparando voz y reconocimiento en español...")
-            tts = TextToSpeech(this@Skull, this@Skull)
+            delay(180L)
+            boot.pushStep(62, "[ 0.65 ] [ OK ] Preparando reconocimiento de voz...")
             initializeSpeechRecognizer()
 
-            delay(240L)
-            boot.pushStep(76, "[ 1.05 ] [ OK ] Cargando historial de chat y biblioteca...")
+            delay(180L)
+            boot.pushStep(78, "[ 0.90 ] [ OK ] Cargando historial de chat y biblioteca...")
             val history = viewModel.memoryRepo.getLastChatMessages(12)
             if (history.isNotEmpty()) {
                 sentMessagesHistory.addAll(history)
-                tvLastMessages.visibility = View.VISIBLE
-                val filteredHistory = sentMessagesHistory.filter { it.startsWith("lily") }
-                tvLastMessages.text = filteredHistory.takeLast(2).joinToString("\n")
+                renderUserMessages()
             }
 
-            delay(240L)
-            boot.pushStep(92, "[ 1.38 ] [ OK ] Enlazando servicio Drive en segundo plano...")
+            delay(180L)
+            boot.pushStep(92, "[ 1.15 ] [ OK ] Enlazando servicio Drive en segundo plano...")
             DriveSyncStatus.restore(applicationContext)
             DriveSyncJob.registerNetworkObserver(applicationContext)
             observeDriveSync()
 
-            delay(260L)
-            boot.pushStep(100, "[ 1.70 ] [ OK ] Tablero listo. Arrancando avatar Matrix...")
-            delay(220L)
+            delay(180L)
+            boot.pushStep(100, "[ 1.40 ] [ OK ] Tablero listo. Arrancando avatar Matrix...")
+            delay(160L)
 
             finishBootSequence()
             DriveSyncJob.start(applicationContext, force = true)
+            // Pre-unpack & warm up the offline Vosk speech model quietly in background so tapping HABLAR is instant!
+            preWarmOfflineSpeech()
+        }
+    }
+
+    private fun preWarmOfflineSpeech() {
+        if (offlineWarmupJob?.isActive == true) return
+        offlineWarmupJob = lifecycleScope.launch(Dispatchers.IO) {
+            runCatching { OfflineMonSpeech(applicationContext).warmUp() }
+                .onFailure { MonLogger.w(TAG, "Warmup de voz offline omitido: ${it.message}") }
         }
     }
 
@@ -263,8 +283,8 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         val screenW = resources.displayMetrics.widthPixels
         val screenH = resources.displayMetrics.heightPixels
-        isWideLayout = screenW >= dpToPx(520) && screenW > screenH
-        val initialPanelW = (screenW * 0.36f).toInt().coerceIn(dpToPx(260), dpToPx(420))
+        isWideLayout = screenW > screenH
+        val initialPanelW = (screenW * 0.36f).toInt().coerceIn(dpToPx(220), (screenW * 0.44f).toInt().coerceAtLeast(dpToPx(220)))
 
         dashboard = LinearLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -296,10 +316,10 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         micButton = Button(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dpToPx(54)
+                dpToPx(52)
             )
             text = "HABLAR"
-            contentDescription = "Hablar con Mon"
+            contentDescription = "Hablar con Alice"
             isAllCaps = false
             textSize = 16f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
@@ -309,16 +329,9 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             compoundDrawablePadding = dpToPx(8)
             gravity = Gravity.CENTER
             setPadding(dpToPx(12), dpToPx(6), dpToPx(12), dpToPx(6))
-            background = GradientDrawable().apply {
-                cornerRadius = dpToPxf(8f)
-                color = ColorStateList(
-                    arrayOf(intArrayOf(-android.R.attr.state_enabled), intArrayOf()),
-                    intArrayOf(Color.rgb(55, 28, 72), Color.rgb(112, 16, 158))
-                )
-                setStroke(dpToPx(2), Color.rgb(0, 240, 255))
-            }
             setOnClickListener { handleHablarClick() }
         }
+        styleMicButton(MicVisualState.IDLE)
 
         var shownTrack: android.net.Uri? = null
         val music = viewModel.music
@@ -328,6 +341,9 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             music = music,
             microphone = micButton,
             onPlayButtonTap = ::handlePlayClickForUnlock,
+            onFactTap = {
+                if (!isAiBusy && isBootComplete) respondToInput("dame un dato de la rola")
+            },
             retrySync = {
                 announceBot("Revisando Drive ahora mismo para buscar nuevas rolas, Lily.", unlockInputAfter = false)
                 DriveSyncJob.start(applicationContext, force = true)
@@ -375,7 +391,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 gravity = Gravity.TOP
             }
             typingVolume = 0.12f
-            startDialogue(listOf("Mon en línea. Iniciando enlace con Drive..."))
+            startDialogue(listOf("Alice en línea. Iniciando enlace con Drive..."))
             onDialogueFinished = {}
         }
 
@@ -401,18 +417,18 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
         }
 
-        val savedVoiceState = sharedPreferences.getBoolean("voice_enabled", true)
+        val savedVoiceState = viewModel.state.bool("voice_enabled", true)
 
         ttsSwitch = Switch(this).apply {
-            text = " Voz de Mon "
+            text = "VOZ DE ALICE"
             setTextColor(Color.rgb(0, 240, 255))
-            typeface = Typeface.MONOSPACE
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             isChecked = savedVoiceState
             thumbTintList = ColorStateList.valueOf(Color.rgb(255, 42, 133))
             trackTintList = ColorStateList.valueOf(Color.rgb(70, 22, 110))
-            textSize = 13f
+            textSize = 11.5f
             setOnCheckedChangeListener { _, isChecked ->
-                sharedPreferences.edit().putBoolean("voice_enabled", isChecked).apply()
+                viewModel.state.put("voice_enabled", isChecked.toString())
             }
         }
         val footerCyan = Color.rgb(0, 240, 255)
@@ -440,30 +456,39 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         )
         footerButtons.forEach { button ->
             button.setPadding(dpToPx(9), 0, dpToPx(9), 0)
-            topControlsLayout.addView(button, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, dpToPx(44)
-            ).apply { marginEnd = dpToPx(6) })
+            topControlsLayout.addView(
+                button,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    dpToPx(44)
+                ).apply { marginEnd = dpToPx(6) }
+            )
         }
         ttsSwitch.apply {
-            text = "VOZ DE MON"
-            textSize = 11.5f
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             background = monControlBackground(this@Skull, footerPink)
             setPadding(dpToPx(8), 0, dpToPx(8), 0)
             minHeight = dpToPx(44)
         }
         topControlsLayout.addView(ttsSwitch)
 
+        // Larger, high-contrast cyberpunk terminal card for the user's messages so they're clearly legible!
         tvLastMessages = TextView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                setMargins(dpToPx(8), 0, dpToPx(8), dpToPx(6))
+                setMargins(dpToPx(4), 0, dpToPx(4), dpToPx(8))
             }
-            setTextColor(Color.parseColor("#B19CD9"))
-            textSize = 11.5f
-            typeface = Typeface.MONOSPACE
+            setTextColor(Color.rgb(232, 250, 255))
+            textSize = 16.5f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            setLineSpacing(dpToPx(4).toFloat(), 1f)
+            setPadding(dpToPx(12), dpToPx(8), dpToPx(12), dpToPx(8))
+            background = GradientDrawable().apply {
+                setColor(Color.argb(232, 9, 5, 22))
+                setStroke(dpToPx(1), Color.rgb(0, 240, 255))
+                cornerRadius = dpToPxf(8f)
+            }
             visibility = View.GONE
         }
 
@@ -495,7 +520,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             setBackgroundColor(Color.TRANSPARENT)
             setPadding(dpToPx(8), dpToPx(6), dpToPx(8), dpToPx(6))
             typeface = Typeface.MONOSPACE
-            textSize = 15f
+            textSize = 16f
             isSingleLine = false
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
             maxLines = 2
@@ -536,8 +561,8 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         inputContainer.addView(etUserInput)
         inputContainer.addView(sendButton)
 
-        bottomWrapper.addView(topControlsLayout)
         bottomWrapper.addView(tvLastMessages)
+        bottomWrapper.addView(topControlsLayout)
         bottomWrapper.addView(inputContainer)
 
         HardwareKeyboardHelper.setupHardwareKeyboard(
@@ -550,13 +575,12 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         rootLayout.addView(dialogueBox)
         rootLayout.addView(bottomWrapper)
 
-        // Assign explicit LayoutParams upfront so CarPlay Android 8-11 never measures a 0x0 or black view
         if (isWideLayout) {
             dashboard.addView(musicPanel, LinearLayout.LayoutParams(initialPanelW, LinearLayout.LayoutParams.MATCH_PARENT))
             dashboard.addView(rootLayout, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
         } else {
-            dashboard.addView(rootLayout, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-            dashboard.addView(musicPanel, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            dashboard.addView(rootLayout, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 0.52f))
+            dashboard.addView(musicPanel, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 0.48f))
         }
 
         var previousPanelWidth = if (isWideLayout) initialPanelW else 0
@@ -564,9 +588,9 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             val width = right - left
             val height = bottom - top
             if (width <= 0 || height <= 0) return@addOnLayoutChangeListener
-            val wide = width >= dpToPx(520) && width > height
+            val wide = width > height
             val panelWidth = if (wide) {
-                (width * 0.36f).toInt().coerceIn(dpToPx(260), dpToPx(420))
+                (width * 0.36f).toInt().coerceIn(dpToPx(220), (width * 0.44f).toInt().coerceAtLeast(dpToPx(220)))
             } else {
                 0
             }
@@ -575,19 +599,23 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 isWideLayout = wide
                 dashboard.post {
                     dashboard.orientation = if (wide) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
-                    dashboard.removeAllViews()
                     if (wide) {
-                        dashboard.addView(musicPanel, LinearLayout.LayoutParams(panelWidth, LinearLayout.LayoutParams.MATCH_PARENT))
-                        dashboard.addView(rootLayout, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+                        if (dashboard.getChildAt(0) !== musicPanel) {
+                            rootLayout.bringToFront()
+                        }
+                        musicPanel.layoutParams = LinearLayout.LayoutParams(panelWidth, LinearLayout.LayoutParams.MATCH_PARENT)
+                        rootLayout.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
                     } else {
-                        dashboard.addView(rootLayout, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-                        dashboard.addView(musicPanel, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+                        if (dashboard.getChildAt(0) !== rootLayout) {
+                            musicPanel.bringToFront()
+                        }
+                        rootLayout.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 0.52f)
+                        musicPanel.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 0.48f)
                     }
                 }
             }
         }
 
-        // Edge-to-edge immersive: only add IME bottom inset so top system bar stays covered
         ViewCompat.setOnApplyWindowInsetsListener(dashboard) { _, insets ->
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
             dashboard.setPadding(0, 0, 0, ime)
@@ -599,7 +627,6 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             insets
         }
 
-        // Add dashboard underneath the boot overlay so Matrix pre-measures cleanly off-screen
         screenContainer.addView(
             dashboard,
             0,
@@ -612,6 +639,38 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (shouldHandleSharedIntent) receiveSharedMp3(intent)
     }
 
+    private enum class MicVisualState { IDLE, PREPARING, READY_LISTENING, PROCESSING, BUSY }
+
+    private fun styleMicButton(state: MicVisualState) {
+        if (!::micButton.isInitialized) return
+        val density = resources.displayMetrics.density
+        val strokePx = (2 * density).toInt().coerceAtLeast(2)
+        val (fillColor, strokeColor, label, desc) = when (state) {
+            MicVisualState.IDLE -> Quad(Color.rgb(112, 16, 158), Color.rgb(0, 240, 255), "HABLAR", "Hablar con Alice")
+            MicVisualState.PREPARING -> Quad(Color.rgb(92, 62, 10), Color.rgb(255, 184, 0), "PREPARANDO...", "Preparando micrófono")
+            MicVisualState.READY_LISTENING -> Quad(Color.rgb(12, 86, 26), Color.rgb(57, 255, 20), "● HABLA AHORA", "Escuchando. Habla ahora")
+            MicVisualState.PROCESSING -> Quad(Color.rgb(26, 62, 92), Color.rgb(0, 240, 255), "PROCESANDO...", "Procesando voz")
+            MicVisualState.BUSY -> Quad(Color.rgb(55, 28, 72), Color.rgb(181, 55, 242), "ESPERA…", "Alice está procesando")
+        }
+        micButton.text = label
+        micButton.contentDescription = desc
+        micButton.background = GradientDrawable().apply {
+            cornerRadius = 8f * density
+            setColor(fillColor)
+            setStroke(strokePx, strokeColor)
+        }
+    }
+
+    private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
+
+    private fun playMicReadyTone() {
+        runCatching {
+            val tone = ToneGenerator(AudioManager.STREAM_MUSIC, 72)
+            tone.startTone(ToneGenerator.TONE_PROP_BEEP, 85)
+            uiHandler.postDelayed({ runCatching { tone.release() } }, 180L)
+        }
+    }
+
     private fun finishBootSequence() {
         isBootComplete = true
         bootOverlay?.let { overlay ->
@@ -619,11 +678,13 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
         bootOverlay = null
         if (isAppInForeground && ::matrixView.isInitialized) {
+            viewModel.music.resumeSavedPlayback()
             matrixView.setAnimationRunning(true)
             musicPanel.setPanelActive(true)
         }
         startBulletins()
         startTrackFacts()
+        scheduleStartupGreeting()
         applyImmersiveFullscreen()
     }
 
@@ -808,38 +869,109 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun startTrackFacts() {
-        if (!isBootComplete || !isAppInForeground || factJob?.isActive == true) return
-        factJob = lifecycleScope.launch {
-            while (true) {
-                delay(60_000)
-                if (!canAnnounceBulletin() || !hasOnlineConnection(this@Skull)) continue
-                val music = viewModel.music
-                if (!music.isActive) continue
-                val track = music.currentUri ?: continue
-                val title = music.currentTitle ?: continue
-                val fact = nextTrackFact(track, title) ?: continue
-                if (canAnnounceBulletin() && music.isActive && music.currentUri == track) {
-                    announceBot(fact, unlockInputAfter = false)
+    private fun scheduleStartupGreeting() {
+        if (!isBootComplete || !isAppInForeground || greetedThisSession || greetingJob?.isActive == true) return
+        greetingJob = lifecycleScope.launch {
+            delay(7_000)
+            if (!ttsSwitch.isChecked) return@launch
+            val greeting = RoadChat.startupLine()
+            val online = hasOnlineConnection(this@Skull)
+            val weather = if (online && bulletin.city != null) fetchBulletin { weather(null) } else null
+            repeat(6) {
+                if (canAnnounceBulletin()) {
+                    greetedThisSession = true
+                    announceBot(if (weather == null) greeting else "$greeting $weather", unlockInputAfter = false)
+                    return@launch
                 }
+                delay(3_000)
             }
         }
     }
 
-    private suspend fun nextTrackFact(track: android.net.Uri, title: String): String? {
-        val facts = factsByTrack.get(track) ?: try {
-            withContext(Dispatchers.IO) { albumArtwork.facts(track, title) }.also {
-                if (it.isNotEmpty()) factsByTrack.put(track, it)
+    private fun startTrackFacts() {
+        if (!isBootComplete || !isAppInForeground || factJob?.isActive == true) return
+        MonLogger.i("AliceDatos", "Primera comprobación automática en 20 segundos")
+        factJob = lifecycleScope.launch {
+            delay(20_000L)
+            while (true) {
+                delay(if (announceTrackFactIfQuiet()) 12 * 60_000L else 30_000L)
             }
+        }
+    }
+
+    private suspend fun announceTrackFactIfQuiet(): Boolean {
+        val music = viewModel.music
+        val track = music.currentUri
+        val title = music.currentTitle
+        val reason = when {
+            !music.isActive -> "reproductor en pausa"
+            track == null || title == null -> "sin pista seleccionada"
+            !canAnnounceBulletin() -> "voz desactivada o Alice ocupada"
+            SystemClock.elapsedRealtime() - lastSpokenAt < 45_000 -> "Alice habló hace menos de 45 segundos"
+            automaticallyAnnounced.get(track) == true -> "ya se anunció un dato de esta pista"
+            !hasOnlineConnection(this) -> "sin conexión a Internet"
+            else -> null
+        }
+        if (reason != null) {
+            MonLogger.d("AliceDatos", "Consulta automática aplazada: $reason")
+            return false
+        }
+        checkNotNull(track)
+        checkNotNull(title)
+        MonLogger.i("AliceDatos", "Consulta automática para «$title»")
+        val fact = try {
+            nextTrackFact(track, title)
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
-            return null
+        } catch (error: Exception) {
+            MonLogger.w("AliceDatos", "Consulta automática: ${error.javaClass.simpleName} ${error.message.orEmpty()}")
+            null
+        }
+        if (fact == null) {
+            MonLogger.i("AliceDatos", "Sin dato automático disponible para «$title»")
+            return true
+        }
+        if (canAnnounceBulletin() && music.isActive && music.currentUri == track &&
+            SystemClock.elapsedRealtime() - lastSpokenAt >= 45_000
+        ) {
+            automaticallyAnnounced.put(track, true)
+            announceBot(fact, unlockInputAfter = false)
+            return true
+        }
+        MonLogger.d("AliceDatos", "Anuncio aplazado: cambió la pista o el estado de voz")
+        return false
+    }
+
+    private suspend fun requestTrackFact(): String {
+        MonLogger.d("AliceDatos", "Consulta manual solicitada")
+        val music = viewModel.music
+        val track = music.currentUri ?: return "Primero selecciona una rola, Lily."
+        val title = music.currentTitle ?: return "Primero selecciona una rola, Lily."
+        if (!hasOnlineConnection(this)) return "El estéreo todavía no tiene Internet. Intenta de nuevo al conectarlo."
+        dialogueBox.startDialogue(listOf("Consultando MusicBrainz para «$title»…"))
+        return try {
+            nextTrackFact(track, title) ?: "MusicBrainz no encontró una coincidencia confiable para «$title». Revisa el título y el artista del archivo."
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: AlbumArtwork.CatalogUnavailable) {
+            MonLogger.w("AliceDatos", "MusicBrainz respondió HTTP ${error.status}")
+            "MusicBrainz no respondió correctamente. Código ${error.status}. Prueba en un momento."
+        } catch (error: Exception) {
+            MonLogger.w("AliceDatos", "Consulta manual: ${error.javaClass.simpleName} ${error.message.orEmpty()}")
+            "Falló la conexión con MusicBrainz. Intenta de nuevo en un momento."
+        }
+    }
+
+    private suspend fun nextTrackFact(track: android.net.Uri, title: String): String? {
+        val facts = factsByTrack.get(track) ?: withContext(Dispatchers.IO) {
+            albumArtwork.facts(track, title)
+        }.also {
+            if (it.isNotEmpty()) factsByTrack.put(track, it)
         }
         if (facts.isEmpty()) return null
         val position = (lastFactIndex.get(track) ?: 0) % facts.size
         lastFactIndex.put(track, position + 1)
-        return facts[position]
+        return facts[position].also { MonLogger.i("AliceDatos", "Dato encontrado: $it") }
     }
 
     private fun startBulletins() {
@@ -847,7 +979,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         bulletinJob = lifecycleScope.launch {
             while (true) {
                 delay(17 * 60 * 1_000L)
-                if (!canAnnounceBulletin()) continue
+                if (!canAnnounceBulletin() || SystemClock.elapsedRealtime() - lastSpokenAt < 90_000) continue
                 val online = hasOnlineConnection(this@Skull)
                 val choice = kotlin.random.Random.nextInt(3)
                 val brief = when {
@@ -895,17 +1027,19 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         speechRecognizer = recognizer?.apply {
             setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
-                    if (isListening && ::etUserInput.isInitialized) etUserInput.hint = "Escuchando..."
+                    if (!isListening) return
+                    onMicReadyForUser()
                 }
 
                 override fun onBeginningOfSpeech() {}
                 override fun onRmsChanged(rmsdB: Float) {}
                 override fun onBufferReceived(buffer: ByteArray?) {}
                 override fun onEndOfSpeech() {
-                    if (isListening && ::micButton.isInitialized) micButton.text = "PROCESANDO..."
+                    if (isListening) styleMicButton(MicVisualState.PROCESSING)
                 }
 
                 override fun onError(error: Int) {
+                    MonLogger.w("AliceVoz", "Error del reconocedor Android: código=$error")
                     if (!isListening) return
                     if (error != SpeechRecognizer.ERROR_NO_MATCH &&
                         error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT &&
@@ -936,9 +1070,26 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                     }
                 }
 
-                override fun onPartialResults(partialResults: Bundle?) {}
+                override fun onPartialResults(partialResults: Bundle?) {
+                    if (!isListening) return
+                    val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull().orEmpty()
+                    if (partial.isNotBlank() && ::dialogueBox.isInitialized) {
+                        dialogueBox.startDialogue(listOf("🎤 $partial"))
+                    }
+                }
+
                 override fun onEvent(eventType: Int, params: Bundle?) {}
             })
+        }
+    }
+
+    private fun onMicReadyForUser() {
+        styleMicButton(MicVisualState.READY_LISTENING)
+        playMicReadyTone()
+        if (::etUserInput.isInitialized) etUserInput.hint = "● Habla ahora..."
+        if (::dialogueBox.isInitialized) {
+            dialogueBox.startDialogue(listOf("● Te escucho, habla ahora..."))
         }
     }
 
@@ -948,7 +1099,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             HardwareKeyboardHelper.setupHardwareKeyboard(
                 editText = etUserInput,
                 onEnterPressed = { triggerSend() },
-            forceDisableSoftKeyboard = false
+                forceDisableSoftKeyboard = false
             )
         }
         applyImmersiveFullscreen()
@@ -970,9 +1121,17 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (isListening || isAiBusy || !isAppInForeground) return
         val recognizer = speechRecognizer
         hideKeyboard()
+        // Stop Mon's own TTS and duck the music immediately so the mic hears Lily cleanly!
+        tts?.stop()
+        finishUtterance(activeUtteranceId)
+        viewModel.music.setMicDucking(true)
+
         isListening = true
-        micButton.text = "ESCUCHANDO..."
-        micButton.contentDescription = "Escuchando. Toca para cancelar"
+        styleMicButton(MicVisualState.PREPARING)
+        if (::dialogueBox.isInitialized) {
+            dialogueBox.startDialogue(listOf("Abriendo micrófono..."))
+        }
+
         if (recognizer == null) {
             startOfflineVoice()
             return
@@ -982,6 +1141,11 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, "es-MX")
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 850L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 650L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 500L)
             }
             recognizer.startListening(intent)
         } catch (error: Exception) {
@@ -993,19 +1157,26 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun startOfflineVoice() {
-        micButton.text = "CARGANDO VOZ…"
+        MonLogger.i("AliceVoz", "Iniciando reconocimiento local con Vosk")
+        styleMicButton(MicVisualState.PREPARING)
         offlineSpeechJob?.cancel()
         offlineSpeechJob = lifecycleScope.launch {
             try {
                 val text = withContext(Dispatchers.IO) {
-                    OfflineMonSpeech(applicationContext).listen {
-                        runOnUiThread {
-                            if (isListening) {
-                                micButton.text = "ESCUCHANDO…"
-                                etUserInput.hint = "Escuchando sin conexión..."
+                    OfflineMonSpeech(applicationContext).listen(
+                        onReady = {
+                            runOnUiThread {
+                                if (isListening) onMicReadyForUser()
+                            }
+                        },
+                        onPartial = { partial ->
+                            runOnUiThread {
+                                if (isListening && ::dialogueBox.isInitialized) {
+                                    dialogueBox.startDialogue(listOf("🎤 $partial"))
+                                }
                             }
                         }
-                    }
+                    )
                 }
                 resetMicrophone()
                 if (text.isNotBlank() && isAppInForeground && !isAiBusy) {
@@ -1038,20 +1209,18 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun resetMicrophone() {
         isListening = false
-        if (::micButton.isInitialized) {
-            micButton.text = "HABLAR"
-            micButton.contentDescription = "Hablar con Mon"
-        }
+        viewModel.music.setMicDucking(false)
+        styleMicButton(if (isAiBusy) MicVisualState.BUSY else MicVisualState.IDLE)
         if (::etUserInput.isInitialized) {
             etUserInput.hint = "Escribe un mensaje..."
         }
     }
 
-    // === FEMALE SPANISH TTS CONFIGURATION ===
+    // === FAST FEMALE SPANISH TTS CONFIGURATION ===
     override fun onInit(status: Int) {
         if (status != TextToSpeech.SUCCESS) {
             MonLogger.e(TAG, "onInit TTS: Falló la inicialización con estado $status")
-            runOnUiThread { if (::ttsSwitch.isInitialized) ttsSwitch.text = "Voz no disponible" }
+            runOnUiThread { if (::ttsSwitch.isInitialized) ttsSwitch.text = "VOZ NO DISP." }
             return
         }
         val engine = tts ?: return
@@ -1066,111 +1235,171 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (result < TextToSpeech.LANG_AVAILABLE) result = engine.setLanguage(Locale("es", "US"))
         if (result < TextToSpeech.LANG_AVAILABLE) result = engine.setLanguage(Locale("es"))
 
-        if (result != TextToSpeech.LANG_MISSING_DATA && result != TextToSpeech.LANG_NOT_SUPPORTED) {
-            val selectedVoice = spanishVoices(engine).firstOrNull {
-                it.name == sharedPreferences.getString("selected_voice", null)
-            } ?: pickFemaleSpanishVoice(engine)
-            if (selectedVoice != null) runCatching { engine.setVoice(selectedVoice) }
-            engine.setPitch(1.03f)
-            engine.setSpeechRate(1.06f)
+        if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
+            MonLogger.e(TAG, "onInit TTS: Idioma español no soportado o datos faltantes")
+            runOnUiThread { if (::ttsSwitch.isInitialized) ttsSwitch.text = "SIN VOZ ES" }
+            return
+        }
 
-            isTtsReady = true
+        // Scan & sort hundreds of TTS voices OFF the main thread so startup never stutters!
+        lifecycleScope.launch(Dispatchers.Default) {
+            val allSpanish = querySpanishVoices(engine)
+            val savedName = viewModel.state.get("selected_voice")
+            val chosen = allSpanish.firstOrNull { it.name == savedName }
+                ?: pickBestFemaleSpanishVoice(allSpanish)
 
-            engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                override fun onStart(utteranceId: String?) {}
-                override fun onDone(utteranceId: String?) = runOnUiThread { finishUtterance(utteranceId) }
-                override fun onStop(utteranceId: String?, interrupted: Boolean) =
-                    runOnUiThread { finishUtterance(utteranceId) }
-                @Deprecated("Deprecated in Java")
-                override fun onError(utteranceId: String?) = runOnUiThread { finishUtterance(utteranceId) }
-            })
+            withContext(Dispatchers.Main) {
+                cachedSpanishVoices = allSpanish
+                val explicitFemale = chosen != null && isIdentifiedFemale(chosen)
+                if (chosen != null) {
+                    runCatching { engine.voice = chosen }
+                    MonLogger.i(TAG, "TTS voz seleccionada: ${chosen.name} (local=${!chosen.isNetworkConnectionRequired}, female=$explicitFemale)")
+                }
+                // Always sound feminine: natural 1.08f for identified female voices, 1.22f if stereo only offers a generic/male voice
+                engine.setPitch(if (explicitFemale) 1.08f else 1.22f)
+                engine.setSpeechRate(1.12f)
 
-            pendingStartupSpeech?.let { queued ->
-                pendingStartupSpeech = null
-                runOnUiThread {
-                    if (!isFinishing && !isDestroyed) speakGirlVoice(queued, releaseInputOnDone = false)
+                engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {}
+                    override fun onDone(utteranceId: String?) = runOnUiThread { finishUtterance(utteranceId) }
+                    override fun onStop(utteranceId: String?, interrupted: Boolean) =
+                        runOnUiThread { finishUtterance(utteranceId) }
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) = runOnUiThread { finishUtterance(utteranceId) }
+                })
+
+                isTtsReady = true
+                // Warm up the TTS synthesis pipeline immediately with 1ms silence so the first real phrase starts faster
+                runCatching { engine.playSilentUtterance(1L, TextToSpeech.QUEUE_ADD, "mon-warmup") }
+
+                pendingStartupSpeech?.let { queued ->
+                    pendingStartupSpeech = null
+                    if (!isFinishing && !isDestroyed) {
+                        speakGirlVoice(queued, releaseInputOnDone = false)
+                    }
                 }
             }
-        } else {
-            MonLogger.e(TAG, "onInit TTS: Idioma español no soportado o datos faltantes")
-            runOnUiThread { if (::ttsSwitch.isInitialized) ttsSwitch.text = "Falta voz en español" }
         }
     }
 
-    private fun spanishVoices(engine: TextToSpeech): List<Voice> =
+    private fun querySpanishVoices(engine: TextToSpeech): List<Voice> =
         runCatching { engine.voices }.getOrNull().orEmpty()
-            .filter { it.locale.language.equals("es", ignoreCase = true) }
-            .sortedWith(compareByDescending<Voice> { isIdentifiedFemale(it) }
-                .thenBy { it.isNetworkConnectionRequired }
-                .thenByDescending { it.locale.country == "MX" }
-                .thenByDescending { it.quality }
-                .thenBy { it.name })
+            .filter { it.locale?.language.equals("es", ignoreCase = true) }
+            .sortedWith(
+                compareBy<Voice> { it.isNetworkConnectionRequired } // Local voices FIRST (instant, zero network lag!)
+                    .thenByDescending { isIdentifiedFemale(it) }
+                    .thenBy { isIdentifiedMale(it) }
+                    .thenByDescending { it.locale.country.equals("MX", ignoreCase = true) }
+                    .thenByDescending { it.locale.country.equals("US", ignoreCase = true) }
+                    .thenByDescending { it.quality }
+                    .thenBy { it.name }
+            )
 
     private fun isIdentifiedFemale(voice: Voice): Boolean {
         val signature = (voice.name + " " + voice.features.orEmpty().joinToString(" "))
             .lowercase(Locale.ROOT)
-        return femaleVoicePattern.containsMatchIn(signature)
+        return femaleVoicePattern.containsMatchIn(signature) && !maleVoicePattern.containsMatchIn(signature)
     }
 
-    private fun pickFemaleSpanishVoice(engine: TextToSpeech): Voice? =
-        spanishVoices(engine).firstOrNull { isIdentifiedFemale(it) &&
-            (!it.isNetworkConnectionRequired || hasOnlineConnection(this)) }
+    private fun isIdentifiedMale(voice: Voice): Boolean {
+        val signature = (voice.name + " " + voice.features.orEmpty().joinToString(" "))
+            .lowercase(Locale.ROOT)
+        return maleVoicePattern.containsMatchIn(signature)
+    }
+
+    private fun pickBestFemaleSpanishVoice(voices: List<Voice>): Voice? {
+        // 1. Local explicitly-female Spanish voice (fastest + clearest female voice)
+        voices.firstOrNull { !it.isNetworkConnectionRequired && isIdentifiedFemale(it) }?.let { return it }
+        // 2. Local non-male Spanish voice
+        voices.firstOrNull { !it.isNetworkConnectionRequired && !isIdentifiedMale(it) }?.let { return it }
+        // 3. Online female Spanish voice only if online and no local female exists
+        if (hasOnlineConnection(this)) {
+            voices.firstOrNull { isIdentifiedFemale(it) }?.let { return it }
+        }
+        // 4. Any local Spanish voice
+        return voices.firstOrNull { !it.isNetworkConnectionRequired } ?: voices.firstOrNull()
+    }
 
     private fun showVoicePicker() {
         val engine = tts
-        val options = if (engine != null) spanishVoices(engine) else emptyList()
+        val options = if (cachedSpanishVoices.isNotEmpty()) {
+            cachedSpanishVoices
+        } else if (engine != null) {
+            querySpanishVoices(engine).also { cachedSpanishVoices = it }
+        } else {
+            emptyList()
+        }
+
         if (options.isEmpty() || engine == null) {
-            androidx.appcompat.app.AlertDialog.Builder(this)
-                .setTitle("Voz de Mon")
-                .setMessage("El motor de voz del estéreo todavía no tiene voces en español. Abre los ajustes de voz de Android para agregarlas.")
-                .setPositiveButton("Ajustes de voz") { _, _ -> openVoiceSettings() }
-                .setNegativeButton("Cerrar", null)
-                .show()
+            CyberDialogs.showMessageDialog(
+                context = this,
+                title = "VOZ DE ALICE",
+                message = "El motor de voz del estéreo todavía no tiene voces en español. Abre los ajustes de voz de Android para agregarlas.",
+                accent = Color.rgb(0, 240, 255),
+                actions = listOf(
+                    CyberDialogs.Action("CERRAR", Color.rgb(181, 55, 242)),
+                    CyberDialogs.Action("AJUSTES DE VOZ", Color.rgb(0, 240, 255)) { openVoiceSettings() }
+                )
+            )
             return
         }
 
         val original = engine.voice
         var selected = options.indexOfFirst { it.name == original?.name }.coerceAtLeast(0)
         var saved = false
-        val labels = options.map { voice ->
+
+        val cyberOptions = options.map { voice ->
             val locality = voice.locale.getDisplayName(Locale("es"))
-            val gender = if (isIdentifiedFemale(voice)) " · Femenina" else ""
-            val connection = if (voice.isNetworkConnectionRequired) " · En línea" else " · Local"
-            "$locality$gender$connection\n${voice.name}"
+            val gender = when {
+                isIdentifiedFemale(voice) -> " · Femenina"
+                isIdentifiedMale(voice) -> " · Masculina"
+                else -> ""
+            }
+            val speedTag = if (voice.isNetworkConnectionRequired) " · En línea (lenta)" else " · Local (rápida)"
+            CyberDialogs.Option(
+                title = "$locality$gender$speedTag",
+                subtitle = voice.name
+            )
         }
-        val dialog = androidx.appcompat.app.AlertDialog.Builder(this)
-            .setTitle("Elige la voz de Mon")
-            .setSingleChoiceItems(labels.toTypedArray(), selected) { _, position -> selected = position }
-            .setPositiveButton("Usar esta voz", null)
-            .setNeutralButton("Probar", null)
-            .setNegativeButton("Cancelar", null)
-            .create()
-        dialog.setOnShowListener {
-            dialog.getButton(android.content.DialogInterface.BUTTON_NEUTRAL).setOnClickListener {
-                if (engine.setVoice(options[selected]) == TextToSpeech.SUCCESS) {
-                    if (!ttsSwitch.isChecked) ttsSwitch.isChecked = true
-                    speakGirlVoice("Hola, Lily. Soy Mon, tu copiloto.", releaseInputOnDone = false)
+
+        CyberDialogs.showChoiceDialog(
+            context = this,
+            title = "SELECCIONAR VOZ DE ALICE",
+            options = cyberOptions,
+            initialSelected = selected,
+            accent = Color.rgb(0, 240, 255),
+            onSelectionChanged = { position -> selected = position },
+            actions = listOf(
+                CyberDialogs.Action("CANCELAR", Color.rgb(181, 55, 242)),
+                CyberDialogs.Action("PROBAR", Color.rgb(0, 240, 255), dismissOnClick = false) {
+                    val v = options[selected]
+                    if (engine.setVoice(v) == TextToSpeech.SUCCESS) {
+                        engine.setPitch(if (isIdentifiedFemale(v)) 1.08f else 1.22f)
+                        if (!ttsSwitch.isChecked) ttsSwitch.isChecked = true
+                        speakGirlVoice("Hola Lily, soy Alice, tu copiloto.", releaseInputOnDone = false)
+                    }
+                },
+                CyberDialogs.Action("USAR VOZ", Color.rgb(255, 42, 133), dismissOnClick = false) { dialog ->
+                    val v = options[selected]
+                    if (engine.setVoice(v) == TextToSpeech.SUCCESS) {
+                        engine.setPitch(if (isIdentifiedFemale(v)) 1.08f else 1.22f)
+                        viewModel.state.put("selected_voice", v.name)
+                        saved = true
+                        if (!ttsSwitch.isChecked) ttsSwitch.isChecked = true
+                        dialog.dismiss()
+                    } else {
+                        android.widget.Toast.makeText(this, "Esa voz no está disponible.", android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                }
+            ),
+            onDismiss = {
+                if (!saved && original != null) {
+                    engine.stop()
+                    finishUtterance(activeUtteranceId)
+                    engine.setVoice(original)
                 }
             }
-            dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
-                if (engine.setVoice(options[selected]) == TextToSpeech.SUCCESS) {
-                    sharedPreferences.edit().putString("selected_voice", options[selected].name).apply()
-                    saved = true
-                    if (!ttsSwitch.isChecked) ttsSwitch.isChecked = true
-                    dialog.dismiss()
-                } else {
-                    android.widget.Toast.makeText(this, "Esa voz no está disponible.", android.widget.Toast.LENGTH_SHORT).show()
-                }
-            }
-        }
-        dialog.setOnDismissListener {
-            if (!saved && original != null) {
-                engine.stop()
-                finishUtterance(activeUtteranceId)
-                engine.setVoice(original)
-            }
-        }
-        dialog.show()
+        )
     }
 
     private fun openVoiceSettings() {
@@ -1199,6 +1428,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             return
         }
 
+        lastSpokenAt = SystemClock.elapsedRealtime()
         val utteranceId = "mon-${++utteranceCounter}"
         activeUtteranceId = utteranceId
         unlockAfterUtterance = releaseInputOnDone
@@ -1206,6 +1436,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         uiHandler.removeCallbacks(resetSpeechVolume)
         uiHandler.postDelayed(resetSpeechVolume, 40_000L)
         val queued = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, Bundle(), utteranceId)
+        MonLogger.d("AliceVoz", "Resultado al enviar respuesta a TTS: $queued")
         if (queued != TextToSpeech.SUCCESS) finishUtterance(utteranceId)
     }
 
@@ -1223,10 +1454,12 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         isAppInForeground = true
         startBulletins()
         startTrackFacts()
+        scheduleStartupGreeting()
         exitUnlocked = false
         allowTemporaryExternalIntent = false
         applyImmersiveFullscreen()
         if (isBootComplete && ::matrixView.isInitialized) {
+            viewModel.music.resumeSavedPlayback()
             matrixView.setAnimationRunning(true)
             musicPanel.setPanelActive(true)
         }
@@ -1234,7 +1467,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             HardwareKeyboardHelper.setupHardwareKeyboard(
                 editText = etUserInput,
                 onEnterPressed = { triggerSend() },
-            forceDisableSoftKeyboard = false
+                forceDisableSoftKeyboard = false
             )
         }
     }
@@ -1274,6 +1507,9 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (level >= TRIM_MEMORY_RUNNING_LOW && ::musicPanel.isInitialized) {
             musicPanel.clearArtwork()
         }
+        if (level >= TRIM_MEMORY_RUNNING_CRITICAL && !isListening) {
+            OfflineMonSpeech.releaseCachedModel()
+        }
     }
 
     override fun onStop() {
@@ -1283,10 +1519,12 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         bulletinJob = null
         factJob?.cancel()
         factJob = null
+        greetingJob?.cancel()
+        greetingJob = null
         stopListening()
         if (::matrixView.isInitialized) matrixView.setAnimationRunning(false)
         if (::musicPanel.isInitialized) musicPanel.setPanelActive(false)
-        if (::musicPanel.isInitialized) viewModel.music.pause()
+        if (::musicPanel.isInitialized) viewModel.music.pauseForBackground()
     }
 
     override fun onDestroy() {
@@ -1295,6 +1533,8 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         uiHandler.removeCallbacksAndMessages(null)
         aiJob?.cancel()
         artworkJob?.cancel()
+        offlineWarmupJob?.cancel()
+        OfflineMonSpeech.releaseCachedModel()
         DriveSyncJob.unregisterNetworkObserver(applicationContext)
         if (::musicPanel.isInitialized) viewModel.music.onChange = null
         runCatching { speechRecognizer?.destroy() }
@@ -1309,17 +1549,33 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         runOnUiThread {
             etUserInput.isEnabled = enabled
             micButton.isEnabled = true
-            micButton.text = if (enabled) "HABLAR" else "ESPERA…"
-            micButton.contentDescription = if (enabled) "Hablar con Mon" else "Mon está procesando"
             if (!enabled) {
                 stopListening()
                 isAiBusy = true
+                styleMicButton(MicVisualState.BUSY)
                 etUserInput.hint = "Espera..."
             } else {
                 isAiBusy = false
+                styleMicButton(MicVisualState.IDLE)
                 dialogueBox.stopModemSoundLoop()
                 etUserInput.hint = "Escribe un mensaje..."
             }
+        }
+    }
+
+    private fun formatUserDisplayLine(raw: String): String {
+        val clean = raw.replaceFirst(Regex("""^lily\[[^\]]*]\$\s*"""), "").trim()
+        return "> lily: $clean"
+    }
+
+    private fun renderUserMessages() {
+        if (!::tvLastMessages.isInitialized) return
+        val filtered = sentMessagesHistory.filter { it.startsWith("lily") }.takeLast(2)
+        if (filtered.isEmpty()) {
+            tvLastMessages.visibility = View.GONE
+        } else {
+            tvLastMessages.visibility = View.VISIBLE
+            tvLastMessages.text = filtered.joinToString("\n", transform = ::formatUserDisplayLine)
         }
     }
 
@@ -1328,12 +1584,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (sentMessagesHistory.size > 12) {
             sentMessagesHistory.removeAt(0)
         }
-        if (!::tvLastMessages.isInitialized) return
-        runOnUiThread {
-            tvLastMessages.visibility = View.VISIBLE
-            val filteredHistory = sentMessagesHistory.filter { it.startsWith("lily") }
-            tvLastMessages.text = filteredHistory.takeLast(2).joinToString("\n")
-        }
+        runOnUiThread { renderUserMessages() }
     }
 
     private fun triggerSend() {
@@ -1371,13 +1622,16 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         aiJob = lifecycleScope.launch {
             if (factCommand.matches(input)) {
-                val track = viewModel.music.currentUri
-                val title = viewModel.music.currentTitle
-                val message = when {
-                    track == null || title == null -> "Pon una rola primero, Lily."
-                    !hasOnlineConnection(this@Skull) -> "Necesito Internet para buscar datos verificados de esa rola."
-                    else -> nextTrackFact(track, title) ?: "No encontré datos confiables de esa versión."
-                }
+                sayDownloadStatus(requestTrackFact())
+                return@launch
+            }
+            val currentSong = RoadChat.wantsNowPlaying(input)
+            if (currentSong) {
+                val music = viewModel.music
+                val title = music.currentTitle
+                val message = if (title == null) "Todavía no hay una rola seleccionada."
+                else if (music.isActive) "Está sonando «$title»."
+                else "Dejaste «$title» en pausa."
                 sayDownloadStatus(message)
                 return@launch
             }
@@ -1456,14 +1710,18 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 isAppInForeground -> {
                     setInputState(true)
                     dialogueBox.startDialogue(listOf("Encontré varias pistas. Elige cuál guardar."))
-                    androidx.appcompat.app.AlertDialog.Builder(this)
-                        .setTitle("¿Cuál quieres descargar?")
-                        .setItems(matches.map { it.title }.toTypedArray()) { _, choice ->
+                    CyberDialogs.showChoiceDialog(
+                        context = this,
+                        title = "¿CUÁL QUIERES DESCARGAR?",
+                        options = matches.map { CyberDialogs.Option(it.title) },
+                        accent = Color.rgb(0, 240, 255),
+                        onItemInstantClick = { choice, dialog ->
+                            dialog.dismiss()
                             setInputState(false)
                             aiJob = lifecycleScope.launch { saveDownload(matches[choice]) }
-                        }
-                        .setNegativeButton("Cancelar", null)
-                        .show()
+                        },
+                        actions = listOf(CyberDialogs.Action("CANCELAR", Color.rgb(181, 55, 242)))
+                    )
                 }
                 else -> setInputState(true)
             }
@@ -1532,6 +1790,5 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         imm.hideSoftInputFromWindow(etUserInput.windowToken, 0)
     }
 
-    private companion object {
-    }
+    private companion object
 }
