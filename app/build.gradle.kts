@@ -1,3 +1,5 @@
+import java.util.zip.ZipFile
+
 plugins {
     alias(libs.plugins.android.application)
 }
@@ -12,12 +14,14 @@ android {
         applicationId = "com.lilyroksanne.mon"
         minSdk = 27
         targetSdk = 37
-        versionCode = 6
-        versionName = "2.7.0"
+        versionCode = 9
+        versionName = "2.10.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         
     }
+
+    androidResources { noCompress += "zip" }
 
     buildTypes {
         release {
@@ -38,6 +42,7 @@ base {
 }
 
 dependencies {
+    implementation("com.alphacephei:vosk-android:0.3.75")
     // Corrutinas (requeridas para usar delay y llamadas asíncronas)
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     // DocumentFile para manejar SAF
@@ -58,3 +63,17 @@ dependencies {
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(libs.androidx.junit)
 }
+
+val spanishSpeechModel = layout.projectDirectory.file("src/main/assets/vosk-es-0.42.zip").asFile
+val verifySpanishSpeechModel = tasks.register("verifySpanishSpeechModel") {
+    inputs.file(spanishSpeechModel)
+    doLast {
+        ZipFile(spanishSpeechModel).use { zip ->
+            check(zip.getEntry("vosk-model-small-es-0.42/am/final.mdl") != null &&
+                zip.getEntry("vosk-model-small-es-0.42/conf/model.conf") != null) {
+                "El modelo local de reconocimiento en español está incompleto."
+            }
+        }
+    }
+}
+tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(verifySpanishSpeechModel) }

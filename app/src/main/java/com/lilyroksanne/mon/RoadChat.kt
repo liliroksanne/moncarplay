@@ -137,6 +137,17 @@ internal object RoadChat {
         )
     )
 
+    private val idleLines = listOf(
+        "Lily, el tablero sigue despierto. ¿Todo bien por ahí?",
+        "Aquí tu copiloto. La siguiente rola queda a tu elección.",
+        "Un saludo desde el tablero, Lily. Sigue disfrutando el camino.",
+        "Parte de Mon. Música lista y copiloto presente.",
+        "Este viaje pide un buen coro, Lily.",
+        "Si la rola está buena, también se vale repetirla."
+    )
+
+    fun idleLine(): String = idleLines.random()
+
     private val fallback = listOf(
         "Aquí estoy, Lily. Prueba «pon una rola» o «cuéntame un chiste».",
         "Esa me agarró en curva, Lily. ¿Quieres música?",

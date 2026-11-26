@@ -64,16 +64,15 @@ internal class Mp3Panel(
         }
     }
 
-    // Single ImageView with alpha=0.34f over solid dark background eliminates an extra full-panel scrim overdraw pass
     private val coverView = ImageView(context).apply {
         scaleType = ImageView.ScaleType.CENTER_CROP
-        alpha = 0.34f
+        alpha = 0.66f
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
         colorFilter = ColorMatrixColorFilter(
             floatArrayOf(
-                0.35f, 0.25f, 0.10f, 0f, 0f,
-                0.10f, 0.28f, 0.20f, 0f, 0f,
-                0.35f, 0.45f, 0.35f, 0f, 10f,
+                0.18f, 0.28f, 0.05f, 0f, 6f,
+                0.05f, 0.09f, 0.02f, 0f, 1f,
+                0.24f, 0.40f, 0.08f, 0f, 12f,
                 0f, 0f, 0f, 1f, 0f
             )
         )
@@ -85,6 +84,27 @@ internal class Mp3Panel(
 
     private val statusHeader = CyberStatusHeader(context)
     private val visualizer = CyberVisualizerView(context)
+
+    private val equalizerButton = cyberButton("EQ", "Abrir ecualizador", neonCyan, ::showEqualizer)
+    private val shuffleButton = cyberButton("ALEATORIO", "Activar aleatorio", neonPurple) { music.toggleShuffle() }
+    private val volumeValue = label(11f, neonCyan).apply { text = "${music.volume}%" }
+    private val volumeBar = SeekBar(context).apply {
+        max = 100
+        progress = music.volume
+        contentDescription = "Volumen de la música"
+        progressTintList = ColorStateList.valueOf(neonCyan)
+        thumbTintList = ColorStateList.valueOf(neonMagenta)
+        setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(bar: SeekBar?, level: Int, fromUser: Boolean) {
+                if (fromUser) {
+                    music.setVolumeLevel(level)
+                    volumeValue.text = "$level%"
+                }
+            }
+            override fun onStartTrackingTouch(bar: SeekBar?) {}
+            override fun onStopTrackingTouch(bar: SeekBar?) {}
+        })
+    }
 
     private val track = label(15f, Color.WHITE).apply {
         typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
@@ -169,7 +189,10 @@ internal class Mp3Panel(
     }
 
     init {
-        setBackgroundColor(Color.rgb(6, 3, 14))
+        background = GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            intArrayOf(Color.rgb(38, 11, 60), Color.rgb(10, 4, 21), Color.rgb(28, 8, 45))
+        )
 
         addView(coverView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
@@ -232,7 +255,16 @@ internal class Mp3Panel(
         toggle.textSize = 21f
         next.textSize = 19f
         addRow(content, previous, toggle, next, height = 46)
-        addRow(content, addMp3Btn, library, height = 36)
+        addRow(content, addMp3Btn, library, equalizerButton, height = 40)
+        content.addView(LinearLayout(context).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(label(11f, neonCyan).apply { text = "VOL" })
+            addView(volumeBar, LinearLayout.LayoutParams(0, dp(48), 1f))
+            addView(volumeValue)
+            addView(shuffleButton, LinearLayout.LayoutParams(dp(84), dp(42)).apply {
+                marginStart = dp(6)
+            })
+        }, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(48)))
 
         // 5. Hablar voice button in the left panel
         content.addView(
@@ -279,6 +311,20 @@ internal class Mp3Panel(
         renderSync(sync)
         music.onChange = ::refresh
         refresh()
+    }
+
+    private fun showEqualizer() {
+        val presets = MusicEqPreset.entries
+        AlertDialog.Builder(context)
+            .setTitle("Ecualizador")
+            .setSingleChoiceItems(presets.map { it.label }.toTypedArray(), presets.indexOf(music.eqPreset)) { _, choice ->
+                music.chooseEqualizer(presets[choice])
+                if (music.eqFailed) android.widget.Toast.makeText(
+                    context, "El estéreo no ofrece ecualizador para esta salida.", android.widget.Toast.LENGTH_LONG
+                ).show()
+            }
+            .setPositiveButton("Listo", null)
+            .show()
     }
 
     fun setArtwork(bitmap: Bitmap?) {
@@ -477,6 +523,9 @@ internal class Mp3Panel(
         }
 
         visualizer.updateAudioState(music.isActive, music.audioSessionId)
+        equalizerButton.text = if (music.eqPreset == MusicEqPreset.FLAT) "EQ" else "EQ · ON"
+        shuffleButton.text = if (music.shuffle) "ALEATORIO ✓" else "ALEATORIO"
+        shuffleButton.contentDescription = if (music.shuffle) "Desactivar aleatorio" else "Activar aleatorio"
         onMusicChanged(this)
     }
 

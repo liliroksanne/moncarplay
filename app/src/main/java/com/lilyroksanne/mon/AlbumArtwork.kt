@@ -9,6 +9,7 @@ import android.os.SystemClock
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.net.URL
@@ -19,21 +20,37 @@ import javax.net.ssl.HttpsURLConnection
 
 internal class AlbumArtwork(private val context: Context) {
     private data class Metadata(val title: String, val artist: String, val album: String, val picture: ByteArray?)
-    private data class Release(val id: String, val score: Int)
+    data class Result(val cover: Bitmap?, val genre: String?)
+    private data class Release(val id: String, val group: String, val score: Int)
+    private val genres = context.getSharedPreferences("MonFoundGenres", Context.MODE_PRIVATE)
 
-    suspend fun load(track: Uri, fallbackTitle: String): Bitmap? {
+    suspend fun load(track: Uri, fallbackTitle: String, needsGenre: Boolean): Result {
         val directory = File(context.cacheDir, "album-art").apply { mkdirs() }
         val key = MessageDigest.getInstance("SHA-256").digest(track.toString().toByteArray())
             .joinToString("") { "%02x".format(it) }
         val cached = File(directory, "$key.jpg")
-        if (cached.isFile) {
-            decodeFileCompact(cached.path)?.let {
-                cached.setLastModified(System.currentTimeMillis())
-                return it
-            }
-        }
+        val cachedCover = if (cached.isFile) decodeFileCompact(cached.path) else null
+        if (cachedCover != null) cached.setLastModified(System.currentTimeMillis())
+        var genre = genres.getString(key, null)
+        if (cachedCover != null && (!needsGenre || genre != null)) return Result(cachedCover, genre)
+
         val tags = readMetadata(track, fallbackTitle)
-        val bitmap = tags.picture?.let(::decode) ?: fetchCover(tags) ?: return null
+        val embedded = cachedCover ?: tags.picture?.let(::decode)
+        val metadata = if ((embedded == null || (needsGenre && genre == null)) && hasOnlineConnection(context)) {
+            try {
+                fetchMetadata(tags, embedded == null, needsGenre && genre == null)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                Result(null, null)
+            }
+        } else Result(null, null)
+        if (metadata.genre != null) {
+            genre = metadata.genre
+            genres.edit().putString(key, genre).apply()
+        }
+        val bitmap = embedded ?: metadata.cover ?: return Result(null, genre)
+        if (cachedCover != null) return Result(bitmap, genre)
         runCatching {
             val pending = File.createTempFile("cover-", ".tmp", directory)
             try {
@@ -45,7 +62,7 @@ internal class AlbumArtwork(private val context: Context) {
             directory.listFiles { file -> file.extension == "jpg" }
                 ?.sortedByDescending { it.lastModified() }?.drop(20)?.forEach { it.delete() }
         }
-        return bitmap
+        return Result(bitmap, genre)
     }
 
     private fun readMetadata(track: Uri, fallback: String): Metadata {
@@ -70,9 +87,80 @@ internal class AlbumArtwork(private val context: Context) {
         }.getOrDefault(Metadata(guessedTitle, guessedArtist, "", null))
     }
 
-    private suspend fun fetchCover(tags: Metadata): Bitmap? {
+    private suspend fun fetchMetadata(tags: Metadata, needCover: Boolean, needGenre: Boolean): Result {
         val title = normalized(tags.title)
-        if (title.isBlank()) return null
+        if (title.isBlank()) return Result(null, null)
+        val records = recordingsFor(tags)
+            ?: return Result(if (needCover) findRelatedImage(tags) else null, null)
+        val album = normalized(tags.album)
+        val releases = mutableListOf<Release>()
+        var genre: String? = null
+        for (i in 0 until records.length()) {
+            val record = records.optJSONObject(i) ?: continue
+            if (normalized(record.optString("title")) != title) continue
+            if (needGenre && genre == null) genre = findGenre(record)
+            val entries = record.optJSONArray("releases") ?: continue
+            for (j in 0 until entries.length()) {
+                val release = entries.optJSONObject(j) ?: continue
+                val id = release.optString("id")
+                if (!RELEASE_ID.matches(id)) continue
+                val albumMatches = album.isNotBlank() && normalized(release.optString("title")) == album
+                val official = release.optString("status").equals("Official", ignoreCase = true)
+                val score = record.optInt("score") + (if (albumMatches) 150 else 0) + (if (official) 10 else 0)
+                val group = release.optJSONObject("release-group")
+                if (needGenre && genre == null) genre = group?.let(::findGenre)
+                releases.add(Release(id, group?.optString("id").orEmpty(), score))
+            }
+        }
+        val sorted = releases.sortedByDescending { it.score }.distinctBy { it.id }.take(4)
+        val picture = if (needCover) sorted.firstNotNullOfOrNull { release ->
+            cover("release", release.id)
+                ?: release.group.takeIf(RELEASE_ID::matches)?.let { cover("release-group", it) }
+        } ?: findRelatedImage(tags) else null
+        if (needGenre && genre == null) {
+            val group = sorted.firstOrNull { RELEASE_ID.matches(it.group) }?.group
+            if (group != null) {
+                val genreUrl = "https://musicbrainz.org/ws/2/release-group/$group?inc=genres&fmt=json"
+                genre = musicBrainz(genreUrl)?.let { findGenre(JSONObject(it.toString(Charsets.UTF_8))) }
+            }
+        }
+        return Result(picture, genre)
+    }
+
+    suspend fun facts(track: Uri, fallbackTitle: String): List<String> {
+        val tags = readMetadata(track, fallbackTitle)
+        val records = recordingsFor(tags) ?: return emptyList()
+        val matches = (0 until records.length()).mapNotNull { records.optJSONObject(it) }
+            .filter { normalized(it.optString("title")) == normalized(tags.title) }
+        if (tags.artist.isBlank() && matches.map(::artistCredit).filter { it.isNotBlank() }.distinct().size > 1) {
+            return emptyList()
+        }
+        val record = matches.maxByOrNull { it.optInt("score") } ?: return emptyList()
+        val title = record.optString("title")
+        val credit = artistCredit(record)
+        val year = record.optString("first-release-date").take(4).toIntOrNull()
+        val releaseArray = record.optJSONArray("releases")
+        val albums = (0 until (releaseArray?.length() ?: 0)).mapNotNull { releaseArray?.optJSONObject(it) }
+        val album = albums.firstOrNull { tags.album.isNotBlank() &&
+            normalized(it.optString("title")) == normalized(tags.album)
+        } ?: albums.firstOrNull { it.optJSONObject("release-group")?.optString("primary-type") == "Album" }
+        return buildList {
+            if (credit.isNotBlank()) add("Según MusicBrainz, «$title» está acreditada a $credit.")
+            if (year != null) add("Según MusicBrainz, la primera publicación registrada de «$title» fue en $year.")
+            album?.optString("title")?.takeIf { it.isNotBlank() }?.let {
+                add("MusicBrainz registra «$title» en el álbum «$it».")
+            }
+        }
+    }
+
+    private fun artistCredit(record: JSONObject): String {
+        val credits = record.optJSONArray("artist-credit") ?: return ""
+        return (0 until credits.length()).mapNotNull { credits.optJSONObject(it) }.joinToString("") {
+            it.optString("name") + it.optString("joinphrase")
+        }.trim()
+    }
+
+    private suspend fun recordingsFor(tags: Metadata): JSONArray? {
         val query = buildString {
             append("recording:\"").append(quote(tags.title)).append('"')
             if (tags.artist.isNotBlank()) append(" AND artist:\"").append(quote(tags.artist)).append('"')
@@ -82,34 +170,48 @@ internal class AlbumArtwork(private val context: Context) {
             .appendQueryParameter("query", query)
             .appendQueryParameter("limit", "6")
             .build()
-        val json = rateLimit.withLock {
-            val wait = 1_100L - (SystemClock.elapsedRealtime() - previousRequest)
-            if (wait > 0) delay(wait)
-            previousRequest = SystemClock.elapsedRealtime()
-            get(url.toString(), setOf("musicbrainz.org"), 512 * 1024)
-        } ?: return null
-        val records = JSONObject(json.toString(Charsets.UTF_8)).optJSONArray("recordings") ?: return null
-        val album = normalized(tags.album)
-        val releases = mutableListOf<Release>()
-        for (i in 0 until records.length()) {
-            val record = records.optJSONObject(i) ?: continue
-            if (normalized(record.optString("title")) != title) continue
-            val entries = record.optJSONArray("releases") ?: continue
-            for (j in 0 until entries.length()) {
-                val release = entries.optJSONObject(j) ?: continue
-                val id = release.optString("id")
-                if (!RELEASE_ID.matches(id)) continue
-                val albumMatches = album.isNotBlank() && normalized(release.optString("title")) == album
-                val official = release.optString("status").equals("Official", ignoreCase = true)
-                val score = record.optInt("score") + (if (albumMatches) 150 else 0) + (if (official) 10 else 0)
-                releases.add(Release(id, score))
-            }
+        return musicBrainz(url.toString())?.let {
+            JSONObject(it.toString(Charsets.UTF_8)).optJSONArray("recordings")
         }
-        return releases.sortedByDescending { it.score }.distinctBy { it.id }.take(4).firstNotNullOfOrNull { release ->
-            get("https://coverartarchive.org/release/${release.id}/front-250", COVER_HOSTS, 2 * 1024 * 1024)
-                ?.let(::decode)
-                ?: get("https://coverartarchive.org/release/${release.id}/front-500", COVER_HOSTS, 3 * 1024 * 1024)
-                    ?.let(::decode)
+    }
+
+    private suspend fun musicBrainz(address: String): ByteArray? = rateLimit.withLock {
+        val wait = 1_100L - (SystemClock.elapsedRealtime() - previousRequest)
+        if (wait > 0) delay(wait)
+        previousRequest = SystemClock.elapsedRealtime()
+        get(address, setOf("musicbrainz.org"), 512 * 1024)
+    }
+
+    private fun cover(kind: String, id: String): Bitmap? =
+        get("https://coverartarchive.org/$kind/$id/front-500", COVER_HOSTS, 3 * 1024 * 1024)?.let(::decode)
+
+    private fun findGenre(item: JSONObject): String? {
+        val tags = item.optJSONArray("genres") ?: item.optJSONArray("tags") ?: return null
+        return (0 until tags.length())
+            .mapNotNull { tags.optJSONObject(it) }
+            .filter { it.optInt("count", 1) > 0 && it.optString("name").lowercase(Locale.ROOT) in KNOWN_GENRES }
+            .maxByOrNull { it.optInt("count", 1) }?.optString("name")
+            ?.replaceFirstChar { it.titlecase(Locale.ROOT) }
+    }
+
+    private fun findRelatedImage(tags: Metadata): Bitmap? {
+        if (tags.artist.isBlank()) return null
+        val artist = normalized(tags.artist)
+        if (artist.isBlank()) return null
+        val endpoint = Uri.parse("https://commons.wikimedia.org/w/api.php").buildUpon()
+            .appendQueryParameter("action", "query").appendQueryParameter("format", "json")
+            .appendQueryParameter("formatversion", "2").appendQueryParameter("generator", "search")
+            .appendQueryParameter("gsrnamespace", "6").appendQueryParameter("gsrlimit", "6")
+            .appendQueryParameter("gsrsearch", "\"${quote(tags.artist)}\" filetype:bitmap")
+            .appendQueryParameter("prop", "imageinfo").appendQueryParameter("iiprop", "url")
+            .appendQueryParameter("iiurlwidth", "480").build()
+        val json = get(endpoint.toString(), setOf("commons.wikimedia.org"), 256 * 1024) ?: return null
+        val pages = JSONObject(json.toString(Charsets.UTF_8)).optJSONObject("query")?.optJSONArray("pages") ?: return null
+        return (0 until pages.length()).firstNotNullOfOrNull { index ->
+            val page = pages.optJSONObject(index) ?: return@firstNotNullOfOrNull null
+            if (!normalized(page.optString("title")).contains(artist)) return@firstNotNullOfOrNull null
+            val image = page.optJSONArray("imageinfo")?.optJSONObject(0)?.optString("thumburl").orEmpty()
+            if (image.isBlank()) null else get(image, setOf("upload.wikimedia.org"), 2 * 1024 * 1024)?.let(::decode)
         }
     }
 
@@ -194,6 +296,12 @@ internal class AlbumArtwork(private val context: Context) {
         val rateLimit = Mutex()
         var previousRequest = -1_100L
         val RELEASE_ID = Regex("[a-fA-F0-9-]{36}")
+        val KNOWN_GENRES = setOf(
+            "rock", "pop", "hip hop", "rap", "jazz", "blues", "country", "punk", "metal", "heavy metal",
+            "hard rock", "alternative rock", "indie rock", "classical", "electronic", "house", "techno",
+            "dance", "disco", "soul", "funk", "reggae", "salsa", "cumbia", "bachata", "reggaeton",
+            "folk", "latin", "r&b", "ambient", "soundtrack", "regional mexican", "alternative metal"
+        )
         val COVER_HOSTS = setOf("coverartarchive.org", "archive.org")
     }
 }

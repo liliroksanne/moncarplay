@@ -6,6 +6,7 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaPlayer
+import android.media.audiofx.Equalizer
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -37,8 +38,20 @@ internal class LocalMp3Player(
     private val library = mutableListOf<Track>()
     private var index = 0
     private var player: MediaPlayer? = null
+    private var equalizer: Equalizer? = null
+    var eqPreset = MusicEqPreset.entries.firstOrNull { it.name == preferences.getString("eqPreset", null) }
+        ?: MusicEqPreset.FLAT
+        private set
+    var eqFailed = false
+        private set
     private var ready = false
     private var playWhenReady = false
+    var volume: Int = preferences.getInt("volume", 100).coerceIn(0, 100)
+        private set
+    var shuffle: Boolean = preferences.getBoolean("shuffle", false)
+        private set
+    private var speechDucking = false
+    private val shuffled = mutableListOf<Int>()
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val audioAttributes = AudioAttributes.Builder()
         .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -48,7 +61,7 @@ internal class LocalMp3Player(
         .setAudioAttributes(audioAttributes)
         .setWillPauseWhenDucked(true)
         .setOnAudioFocusChangeListener { change ->
-            if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+            if (change == AudioManager.AUDIOFOCUS_LOSS || (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT && !speechDucking)) {
                 runOnMain { pause() }
             }
         }
@@ -153,6 +166,11 @@ internal class LocalMp3Player(
         else null
     }
 
+    fun applyFoundGenre(uri: Uri, genre: String) {
+        val position = library.indexOfFirst { it.uri == uri }
+        if (library.getOrNull(position)?.genre == UNTAGGED) setGenre(position, genre)
+    }
+
     fun setGenre(position: Int, genre: String) {
         val track = library.getOrNull(position) ?: return
         library[position] = track.copy(genre = cleanGenre(genre))
@@ -163,6 +181,7 @@ internal class LocalMp3Player(
 
     fun select(position: Int, genre: String? = null) {
         if (position in library.indices) {
+            if (queueGenre != genre) shuffled.clear()
             queueGenre = genre
             load(position)
         }
@@ -171,9 +190,44 @@ internal class LocalMp3Player(
     fun step(delta: Int) {
         val queue = entries(queueGenre)
         if (queue.isEmpty()) return
+        if (shuffle && delta > 0) {
+            load(shuffledNext(queue))
+            return
+        }
         val current = queue.indexOfFirst { it.position == index }
         val goal = if (current == -1) 0 else Math.floorMod(current + delta, queue.size)
         load(queue[goal].position)
+    }
+
+    fun setVolumeLevel(value: Int) {
+        volume = value.coerceIn(0, 100)
+        preferences.edit().putInt("volume", volume).apply()
+        applyVolume()
+    }
+
+    fun setSpeechDucking(enabled: Boolean) {
+        speechDucking = enabled
+        applyVolume()
+    }
+
+    private fun applyVolume() {
+        val level = (volume / 100f) * if (speechDucking) 0.18f else 1f
+        if (ready) runCatching { player?.setVolume(level, level) }
+    }
+
+    fun toggleShuffle() {
+        shuffle = !shuffle
+        shuffled.clear()
+        preferences.edit().putBoolean("shuffle", shuffle).apply()
+        notifyChanged()
+    }
+
+    private fun shuffledNext(queue: List<LibraryEntry>): Int {
+        val positions = queue.map { it.position }
+        shuffled.retainAll(positions.toSet())
+        shuffled.remove(index)
+        if (shuffled.isEmpty()) shuffled.addAll(positions.filter { it != index }.shuffled())
+        return if (shuffled.isNotEmpty()) shuffled.removeAt(shuffled.lastIndex) else positions.first()
     }
 
     private fun cleanGenre(genre: String?): String {
@@ -215,13 +269,20 @@ internal class LocalMp3Player(
             next.setOnPreparedListener {
                 if (it === player) {
                     ready = true
+                    applyVolume()
+                    applyEqualizer()
                     if (playWhenReady) start(it)
                     notifyChanged()
                 }
             }
             next.setOnCompletionListener {
                 if (it !== player) return@setOnCompletionListener
-                val after = entries(queueGenre).firstOrNull { entry -> entry.position > index }
+                val queue = entries(queueGenre)
+                if (shuffle && queue.size > 1) {
+                    load(shuffledNext(queue))
+                    return@setOnCompletionListener
+                }
+                val after = queue.firstOrNull { entry -> entry.position > index }
                 if (after != null) {
                     load(after.position)
                 } else {
@@ -237,6 +298,27 @@ internal class LocalMp3Player(
             notifyChanged()
         } catch (_: Exception) {
             reportError("No pude abrir este MP3. Revisa el archivo o elige otra pista.")
+        }
+    }
+
+    fun chooseEqualizer(preset: MusicEqPreset) {
+        eqPreset = preset
+        preferences.edit().putString("eqPreset", preset.name).apply()
+        applyEqualizer()
+        notifyChanged()
+    }
+
+    private fun applyEqualizer() {
+        if (!ready || audioSessionId == 0) return
+        eqFailed = false
+        if (eqPreset == MusicEqPreset.FLAT && equalizer == null) return
+        try {
+            val effect = equalizer ?: Equalizer(0, audioSessionId).also { equalizer = it }
+            eqPreset.applyTo(effect)
+        } catch (_: RuntimeException) {
+            eqFailed = true
+            runCatching { equalizer?.release() }
+            equalizer = null
         }
     }
 
@@ -274,6 +356,9 @@ internal class LocalMp3Player(
     }
 
     private fun releasePlayer() {
+        runCatching { equalizer?.release() }
+        equalizer = null
+        eqFailed = false
         playWhenReady = false
         ready = false
         runCatching { player?.release() }

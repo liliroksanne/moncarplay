@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
+import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
@@ -109,6 +110,23 @@ internal class CyberBootOverlay(context: Context) : LinearLayout(context) {
             terminalBox,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
         )
+    }
+
+    fun addRecoveryButton(onTap: () -> Unit = {}, onRecovery: () -> Unit) {
+        addView(Button(context).apply {
+            var taps = 0
+            text = "RECUPERAR INICIO · 3 TOQUES"
+            setOnClickListener {
+                onTap()
+                taps++
+                if (taps >= 3) {
+                    isEnabled = false
+                    onRecovery()
+                } else {
+                    text = "RECUPERAR INICIO · $taps/3"
+                }
+            }
+        }, LayoutParams(LayoutParams.MATCH_PARENT, dp(52)))
     }
 
     fun pushStep(percent: Int, line: String) {

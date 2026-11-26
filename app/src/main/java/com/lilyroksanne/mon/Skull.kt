@@ -117,11 +117,20 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     private lateinit var sharedPreferences: SharedPreferences
     private val timestampFormat = SimpleDateFormat("yyMMdd-HHmmss", Locale.US)
 
+    private val femaleVoicePattern = Regex(
+        """(?:^|[^a-z])(?:female|femenina|woman|chica|paulina|angelica|sofia|lucia|helena|sabina|marisol|esperanza|sfb|esf|eef)(?=$|[^a-z])"""
+    )
     private var tts: TextToSpeech? = null
     private var isTtsReady = false
     private var pendingStartupSpeech: String? = null
 
     private var speechRecognizer: SpeechRecognizer? = null
+    private var offlineSpeechJob: Job? = null
+    private var bootJob: Job? = null
+    private var activeUtteranceId: String? = null
+    private var unlockAfterUtterance = false
+    private var utteranceCounter = 0
+    private val resetSpeechVolume = Runnable { finishUtterance(activeUtteranceId) }
     private var isListening = false
     private var isAiBusy = false
     private var awaitingDownloadTitle = false
@@ -130,6 +139,19 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private var aiJob: Job? = null
     private var artworkJob: Job? = null
+    private var bulletinJob: Job? = null
+    private var factJob: Job? = null
+    private lateinit var messageBar: LinearLayout
+    private val albumArtwork by lazy { AlbumArtwork(applicationContext) }
+    private val factsByTrack = object : android.util.LruCache<android.net.Uri, List<String>>(16) {}
+    private val lastFactIndex = object : android.util.LruCache<android.net.Uri, Int>(16) {}
+    private val factCommand = Regex(
+        """^(?:mon[, ]+)?(?:(?:dame|dime|cu[eé]ntame)\s+)?(?:un\s+)?(?:factos?|datos?|curiosidad)(?:\s+(?:de|sobre)\s+(?:la\s+)?(?:rola|canci[oó]n|pista))?[?!.]*$""",
+        RegexOption.IGNORE_CASE
+    )
+    private val bulletin by lazy { RoadBulletin(applicationContext) }
+    private val weatherCommand = Regex("""^(?:mon[, ]+)?clima(?:\s+en\s+(.+?))?[?!.]*$""", RegexOption.IGNORE_CASE)
+    private val newsCommand = Regex("""^(?:mon[, ]+)?(?:dame\s+las\s+|las\s+)?(?:noticias|titulares)[?!.]*$""", RegexOption.IGNORE_CASE)
     private var isAppInForeground = false
     private var isWideLayout = true
     private var isBootComplete = false
@@ -174,7 +196,14 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             setBackgroundColor(Color.rgb(4, 3, 10))
         }
         val boot = CyberBootOverlay(this).apply {
-            pushStep(8, "[ 0.05 ] Iniciando kernel MON-CARPLAY OS...")
+            pushStep(8, "[ 0.05 ] Iniciando Mon...")
+            if (MonHome.isDefault(this@Skull)) {
+                addRecoveryButton {
+                    bootJob?.cancel()
+                    MonHome.disableHome(this@Skull)
+                    finish()
+                }
+            }
         }
         bootOverlay = boot
         screenContainer.addView(
@@ -188,7 +217,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         applyImmersiveFullscreen()
 
         // Phased boot initialization keeps the main thread responsive on limited 2-4GB CarPlay units
-        lifecycleScope.launch {
+        bootJob = lifecycleScope.launch {
             delay(180L)
             boot.pushStep(20, "[ 0.22 ] [ OK ] Preparando subsistema de logs y memoria...")
             withContext(Dispatchers.IO) { MonLogger.init(this@Skull) }
@@ -198,7 +227,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             buildMainDashboard(savedInstanceState == null)
 
             delay(240L)
-            boot.pushStep(58, "[ 0.72 ] [ OK ] Inicializando motor de voz femenina (TTS)...")
+            boot.pushStep(58, "[ 0.72 ] Preparando voz y reconocimiento en español...")
             tts = TextToSpeech(this@Skull, this@Skull)
             initializeSpeechRecognizer()
 
@@ -291,7 +320,6 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             setOnClickListener { handleHablarClick() }
         }
 
-        val albumArtwork = AlbumArtwork(applicationContext)
         var shownTrack: android.net.Uri? = null
         val music = viewModel.music
 
@@ -313,16 +341,18 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                     panel.clearArtwork()
                     artworkJob = lifecycleScope.launch {
                         val artwork = try {
-                            withContext(Dispatchers.IO) { albumArtwork.load(uri, name) }
+                            withContext(Dispatchers.IO) { albumArtwork.load(uri, name, music.currentGenre == "Sin género") }
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (_: Exception) {
                             null
                         }
                         if (shownTrack == uri) {
-                            panel.setArtwork(artwork)
-                        } else if (artwork != null && !artwork.isRecycled) {
-                            artwork.recycle()
+                            panel.setArtwork(artwork?.cover)
+                            artwork?.genre?.let { music.applyFoundGenre(uri, it) }
+                            if (artwork?.cover == null && !hasOnlineConnection(this@Skull)) shownTrack = null
+                        } else {
+                            artwork?.cover?.recycle()
                         }
                     }
                 } else if (uri == null) {
@@ -385,6 +415,39 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 sharedPreferences.edit().putBoolean("voice_enabled", isChecked).apply()
             }
         }
+        topControlsLayout.addView(Button(this).apply {
+            text = "Inicio Android"
+            isAllCaps = false
+            textSize = 11f
+            setOnClickListener {
+                allowTemporaryExternalIntent = true
+                MonHome.enableHome(this@Skull)
+            }
+        })
+        topControlsLayout.addView(Button(this).apply {
+            text = "Elegir voz"
+            isAllCaps = false
+            textSize = 11f
+            setOnClickListener { showVoicePicker() }
+        })
+        topControlsLayout.addView(Button(this).apply {
+            text = "Escribir"
+            isAllCaps = false
+            textSize = 11f
+            setOnClickListener {
+                val open = messageBar.visibility != View.VISIBLE
+                messageBar.visibility = if (open) View.VISIBLE else View.GONE
+                if (open) {
+                    etUserInput.requestFocus()
+                    etUserInput.post {
+                        val keyboard = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+                        keyboard.showSoftInput(etUserInput, InputMethodManager.SHOW_IMPLICIT)
+                    }
+                } else {
+                    hideKeyboard()
+                }
+            }
+        })
         topControlsLayout.addView(ttsSwitch)
 
         tvLastMessages = TextView(this).apply {
@@ -407,6 +470,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
 
         val inputContainer = LinearLayout(this).apply {
+            visibility = View.GONE
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -464,6 +528,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             setOnClickListener { triggerSend() }
         }
 
+        messageBar = inputContainer
         inputContainer.addView(etUserInput)
         inputContainer.addView(sendButton)
 
@@ -473,7 +538,8 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         HardwareKeyboardHelper.setupHardwareKeyboard(
             editText = etUserInput,
-            onEnterPressed = { triggerSend() }
+            onEnterPressed = { triggerSend() },
+            forceDisableSoftKeyboard = false
         )
 
         rootLayout.addView(matrixView)
@@ -552,6 +618,8 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             matrixView.setAnimationRunning(true)
             musicPanel.setPanelActive(true)
         }
+        startBulletins()
+        startTrackFacts()
         applyImmersiveFullscreen()
     }
 
@@ -736,6 +804,71 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
+    private fun startTrackFacts() {
+        if (!isBootComplete || !isAppInForeground || factJob?.isActive == true) return
+        factJob = lifecycleScope.launch {
+            while (true) {
+                delay(60_000)
+                if (!canAnnounceBulletin() || !hasOnlineConnection(this@Skull)) continue
+                val music = viewModel.music
+                if (!music.isActive) continue
+                val track = music.currentUri ?: continue
+                val title = music.currentTitle ?: continue
+                val fact = nextTrackFact(track, title) ?: continue
+                if (canAnnounceBulletin() && music.isActive && music.currentUri == track) {
+                    announceBot(fact, unlockInputAfter = false)
+                }
+            }
+        }
+    }
+
+    private suspend fun nextTrackFact(track: android.net.Uri, title: String): String? {
+        val facts = factsByTrack.get(track) ?: try {
+            withContext(Dispatchers.IO) { albumArtwork.facts(track, title) }.also {
+                factsByTrack.put(track, it)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return null
+        }
+        if (facts.isEmpty()) return null
+        val position = (lastFactIndex.get(track) ?: 0) % facts.size
+        lastFactIndex.put(track, position + 1)
+        return facts[position]
+    }
+
+    private fun startBulletins() {
+        if (!isBootComplete || !isAppInForeground || bulletinJob?.isActive == true) return
+        bulletinJob = lifecycleScope.launch {
+            while (true) {
+                delay(17 * 60 * 1_000L)
+                if (!canAnnounceBulletin()) continue
+                val online = hasOnlineConnection(this@Skull)
+                val choice = kotlin.random.Random.nextInt(3)
+                val brief = when {
+                    online && choice == 0 -> fetchBulletin { headlines() }
+                    online && choice == 1 && bulletin.city != null -> fetchBulletin { weather(null) }
+                    else -> null
+                }
+                if (canAnnounceBulletin()) announceBot(brief ?: RoadChat.idleLine(), unlockInputAfter = false)
+            }
+        }
+    }
+
+    private fun canAnnounceBulletin(): Boolean =
+        isAppInForeground && !isListening && !isAiBusy && activeUtteranceId == null && ttsSwitch.isChecked
+
+    private suspend fun fetchBulletin(query: RoadBulletin.() -> String): String? =
+        try {
+            withContext(Dispatchers.IO) { bulletin.query() }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            MonLogger.w(TAG, "No se pudo consultar el boletín: ${error.javaClass.simpleName}")
+            null
+        }
+
     private fun announceBot(text: String, unlockInputAfter: Boolean) {
         if (isFinishing || isDestroyed || !::dialogueBox.isInitialized) return
         if (isListening || isAiBusy) {
@@ -747,8 +880,15 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun initializeSpeechRecognizer() {
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) return
-        speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+        val recognizer = when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                SpeechRecognizer.isOnDeviceRecognitionAvailable(this) ->
+                runCatching { SpeechRecognizer.createOnDeviceSpeechRecognizer(this) }.getOrNull()
+            SpeechRecognizer.isRecognitionAvailable(this) ->
+                runCatching { SpeechRecognizer.createSpeechRecognizer(this) }.getOrNull()
+            else -> null
+        }
+        speechRecognizer = recognizer?.apply {
             setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
                     if (isListening && ::etUserInput.isInitialized) etUserInput.hint = "Escuchando..."
@@ -763,6 +903,15 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
 
                 override fun onError(error: Int) {
                     if (!isListening) return
+                    if (error != SpeechRecognizer.ERROR_NO_MATCH &&
+                        error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT &&
+                        error != SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS
+                    ) {
+                        runCatching { speechRecognizer?.destroy() }
+                        speechRecognizer = null
+                        startOfflineVoice()
+                        return
+                    }
                     resetMicrophone()
                     val message = when (error) {
                         SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
@@ -794,7 +943,8 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (::etUserInput.isInitialized) {
             HardwareKeyboardHelper.setupHardwareKeyboard(
                 editText = etUserInput,
-                onEnterPressed = { triggerSend() }
+                onEnterPressed = { triggerSend() },
+            forceDisableSoftKeyboard = false
             )
         }
         applyImmersiveFullscreen()
@@ -802,9 +952,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun checkPermissionAndStartListening() {
         if (isAiBusy || !isAppInForeground) return
-        if (speechRecognizer == null) {
-            dialogueBox.startDialogue(listOf("El estéreo necesita un servicio de reconocimiento de voz."))
-        } else if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             == PackageManager.PERMISSION_GRANTED
         ) {
             startListening()
@@ -816,11 +964,15 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun startListening() {
         if (isListening || isAiBusy || !isAppInForeground) return
-        val recognizer = speechRecognizer ?: return
+        val recognizer = speechRecognizer
         hideKeyboard()
         isListening = true
         micButton.text = "ESCUCHANDO..."
         micButton.contentDescription = "Escuchando. Toca para cancelar"
+        if (recognizer == null) {
+            startOfflineVoice()
+            return
+        }
         try {
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
@@ -829,13 +981,52 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             }
             recognizer.startListening(intent)
         } catch (error: Exception) {
-            resetMicrophone()
-            dialogueBox.startDialogue(listOf("No pude abrir el micrófono."))
-            MonLogger.e(TAG, "Error al abrir el micrófono", error)
+            MonLogger.e(TAG, "Error del reconocedor de Android, usando el motor local", error)
+            runCatching { speechRecognizer?.destroy() }
+            speechRecognizer = null
+            startOfflineVoice()
+        }
+    }
+
+    private fun startOfflineVoice() {
+        micButton.text = "CARGANDO VOZ…"
+        offlineSpeechJob?.cancel()
+        offlineSpeechJob = lifecycleScope.launch {
+            try {
+                val text = withContext(Dispatchers.IO) {
+                    OfflineMonSpeech(applicationContext).listen {
+                        runOnUiThread {
+                            if (isListening) {
+                                micButton.text = "ESCUCHANDO…"
+                                etUserInput.hint = "Escuchando sin conexión..."
+                            }
+                        }
+                    }
+                }
+                resetMicrophone()
+                if (text.isNotBlank() && isAppInForeground && !isAiBusy) {
+                    etUserInput.setText(text)
+                    triggerSend()
+                } else if (isAppInForeground) {
+                    dialogueBox.startDialogue(listOf("No entendí. Toca Hablar e inténtalo de nuevo."))
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                resetMicrophone()
+                dialogueBox.startDialogue(listOf(error.message ?: "No pude abrir el reconocimiento sin conexión."))
+                MonLogger.e(TAG, "Error de reconocimiento local", error)
+            } catch (error: LinkageError) {
+                resetMicrophone()
+                dialogueBox.startDialogue(listOf("El estéreo no pudo cargar el motor de voz local. Puedes escribir el comando."))
+                MonLogger.e(TAG, "Motor de voz no compatible", error)
+            }
         }
     }
 
     private fun stopListening() {
+        offlineSpeechJob?.cancel()
+        offlineSpeechJob = null
         if (!isListening) return
         resetMicrophone()
         runCatching { speechRecognizer?.cancel() }
@@ -856,6 +1047,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     override fun onInit(status: Int) {
         if (status != TextToSpeech.SUCCESS) {
             MonLogger.e(TAG, "onInit TTS: Falló la inicialización con estado $status")
+            runOnUiThread { if (::ttsSwitch.isInitialized) ttsSwitch.text = "Voz no disponible" }
             return
         }
         val engine = tts ?: return
@@ -871,40 +1063,22 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (result < TextToSpeech.LANG_AVAILABLE) result = engine.setLanguage(Locale("es"))
 
         if (result != TextToSpeech.LANG_MISSING_DATA && result != TextToSpeech.LANG_NOT_SUPPORTED) {
-            val selectedFemaleVoice = pickFemaleSpanishVoice(engine)
-            if (selectedFemaleVoice != null) {
-                runCatching { engine.voice = selectedFemaleVoice }
-                engine.setPitch(1.10f)
-                engine.setSpeechRate(1.06f)
-                MonLogger.i(TAG, "TTS voz femenina seleccionada: ${selectedFemaleVoice.name}")
-            } else {
-                engine.setPitch(1.26f)
-                engine.setSpeechRate(1.06f)
-                MonLogger.i(TAG, "TTS usando voz por defecto con tono femenino (pitch 1.26)")
-            }
+            val selectedVoice = spanishVoices(engine).firstOrNull {
+                it.name == sharedPreferences.getString("selected_voice", null)
+            } ?: pickFemaleSpanishVoice(engine)
+            if (selectedVoice != null) runCatching { engine.setVoice(selectedVoice) }
+            engine.setPitch(1.03f)
+            engine.setSpeechRate(1.06f)
 
             isTtsReady = true
 
             engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) {}
-                override fun onDone(utteranceId: String?) {
-                    if (utteranceId == UTTERANCE_CHAT) {
-                        runOnUiThread {
-                            isAiBusy = false
-                            if (isAppInForeground) setInputState(true) else if (::dialogueBox.isInitialized) dialogueBox.stopModemSoundLoop()
-                        }
-                    }
-                }
-
+                override fun onDone(utteranceId: String?) = runOnUiThread { finishUtterance(utteranceId) }
+                override fun onStop(utteranceId: String?, interrupted: Boolean) =
+                    runOnUiThread { finishUtterance(utteranceId) }
                 @Deprecated("Deprecated in Java")
-                override fun onError(utteranceId: String?) {
-                    if (utteranceId == UTTERANCE_CHAT) {
-                        runOnUiThread {
-                            isAiBusy = false
-                            if (isAppInForeground) setInputState(true) else if (::dialogueBox.isInitialized) dialogueBox.stopModemSoundLoop()
-                        }
-                    }
-                }
+                override fun onError(utteranceId: String?) = runOnUiThread { finishUtterance(utteranceId) }
             })
 
             pendingStartupSpeech?.let { queued ->
@@ -915,45 +1089,93 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             }
         } else {
             MonLogger.e(TAG, "onInit TTS: Idioma español no soportado o datos faltantes")
+            runOnUiThread { if (::ttsSwitch.isInitialized) ttsSwitch.text = "Falta voz en español" }
         }
     }
 
-    private fun pickFemaleSpanishVoice(engine: TextToSpeech): Voice? {
-        val voices = runCatching { engine.voices }.getOrNull()?.filter {
-            it.locale?.language.equals("es", ignoreCase = true)
-        }.orEmpty()
-        if (voices.isEmpty()) return null
+    private fun spanishVoices(engine: TextToSpeech): List<Voice> =
+        runCatching { engine.voices }.getOrNull().orEmpty()
+            .filter { it.locale.language.equals("es", ignoreCase = true) }
+            .sortedWith(compareByDescending<Voice> { isIdentifiedFemale(it) }
+                .thenBy { it.isNetworkConnectionRequired }
+                .thenByDescending { it.locale.country == "MX" }
+                .thenByDescending { it.quality }
+                .thenBy { it.name })
 
-        val femaleHints = listOf(
-            "female", "femenin", "woman", "girl", "chica",
-            "monica", "paulina", "angelica", "sofia", "lucia", "helena", "sabina", "marisol", "esperanza",
-            "sfb", "esf", "fsc", "eea", "eef", "es-mx-x-sfb", "es-us-x-sfb", "es-es-x-eea", "es-es-x-eef"
-        )
-        val maleHints = listOf(
-            "male", "hombre", "man", "jorge", "diego", "carlos", "juan", "alvaro",
-            "esd", "esc", "eed", "eeb", "edm", "es-mx-x-edm", "es-us-x-esd"
-        )
+    private fun isIdentifiedFemale(voice: Voice): Boolean {
+        val signature = (voice.name + " " + voice.features.orEmpty().joinToString(" "))
+            .lowercase(Locale.ROOT)
+        return femaleVoicePattern.containsMatchIn(signature)
+    }
 
-        fun score(v: Voice): Int {
-            val name = v.name.lowercase(Locale.ROOT)
-            val features = runCatching { v.features.joinToString(" ").lowercase(Locale.ROOT) }.getOrDefault("")
-            val combined = "$name $features"
-            var pts = 0
-            if (femaleHints.any { combined.contains(it) }) pts += 100
-            if (maleHints.any { combined.contains(it) }) pts -= 150
-            when (v.locale.country.uppercase(Locale.ROOT)) {
-                "MX" -> pts += 30
-                "US" -> pts += 20
-                "ES" -> pts += 12
-                else -> pts += 5
-            }
-            if (!v.isNetworkConnectionRequired) pts += 15
-            if (v.quality >= Voice.QUALITY_HIGH) pts += 8
-            return pts
+    private fun pickFemaleSpanishVoice(engine: TextToSpeech): Voice? =
+        spanishVoices(engine).firstOrNull { isIdentifiedFemale(it) &&
+            (!it.isNetworkConnectionRequired || hasOnlineConnection(this)) }
+
+    private fun showVoicePicker() {
+        val engine = tts
+        val options = if (engine != null) spanishVoices(engine) else emptyList()
+        if (options.isEmpty() || engine == null) {
+            androidx.appcompat.app.AlertDialog.Builder(this)
+                .setTitle("Voz de Mon")
+                .setMessage("El motor de voz del estéreo todavía no tiene voces en español. Abre los ajustes de voz de Android para agregarlas.")
+                .setPositiveButton("Ajustes de voz") { _, _ -> openVoiceSettings() }
+                .setNegativeButton("Cerrar", null)
+                .show()
+            return
         }
 
-        val best = voices.maxByOrNull(::score) ?: return null
-        return best.takeIf { score(it) > 0 }
+        val original = engine.voice
+        var selected = options.indexOfFirst { it.name == original?.name }.coerceAtLeast(0)
+        var saved = false
+        val labels = options.map { voice ->
+            val locality = voice.locale.getDisplayName(Locale("es"))
+            val gender = if (isIdentifiedFemale(voice)) " · Femenina" else ""
+            val connection = if (voice.isNetworkConnectionRequired) " · En línea" else " · Local"
+            "$locality$gender$connection\n${voice.name}"
+        }
+        val dialog = androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("Elige la voz de Mon")
+            .setSingleChoiceItems(labels.toTypedArray(), selected) { _, position -> selected = position }
+            .setPositiveButton("Usar esta voz", null)
+            .setNeutralButton("Probar", null)
+            .setNegativeButton("Cancelar", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(android.content.DialogInterface.BUTTON_NEUTRAL).setOnClickListener {
+                if (engine.setVoice(options[selected]) == TextToSpeech.SUCCESS) {
+                    if (!ttsSwitch.isChecked) ttsSwitch.isChecked = true
+                    speakGirlVoice("Hola, Lily. Soy Mon, tu copiloto.", releaseInputOnDone = false)
+                }
+            }
+            dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+                if (engine.setVoice(options[selected]) == TextToSpeech.SUCCESS) {
+                    sharedPreferences.edit().putString("selected_voice", options[selected].name).apply()
+                    saved = true
+                    if (!ttsSwitch.isChecked) ttsSwitch.isChecked = true
+                    dialog.dismiss()
+                } else {
+                    android.widget.Toast.makeText(this, "Esa voz no está disponible.", android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        dialog.setOnDismissListener {
+            if (!saved && original != null) {
+                engine.stop()
+                finishUtterance(activeUtteranceId)
+                engine.setVoice(original)
+            }
+        }
+        dialog.show()
+    }
+
+    private fun openVoiceSettings() {
+        allowTemporaryExternalIntent = true
+        runCatching { startActivity(Intent("com.android.settings.TTS_SETTINGS")) }.onFailure {
+            runCatching { startActivity(Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA)) }.onFailure {
+                runCatching { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+            }
+        }
     }
 
     private fun speakGirlVoice(text: String, releaseInputOnDone: Boolean) {
@@ -968,30 +1190,35 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             return
         }
         if (!isTtsReady) {
-            if (!releaseInputOnDone) {
-                pendingStartupSpeech = text
-            } else {
-                runOnUiThread {
-                    isAiBusy = false
-                    setInputState(true)
-                }
-            }
+            pendingStartupSpeech = text
+            if (releaseInputOnDone) setInputState(true)
             return
         }
 
-        val utteranceId = if (releaseInputOnDone) UTTERANCE_CHAT else UTTERANCE_ANNOUNCE
-        val params = Bundle().apply {
-            putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId)
-        }
-        val queued = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
-        if (queued != TextToSpeech.SUCCESS && releaseInputOnDone) {
-            setInputState(true)
-        }
+        val utteranceId = "mon-${++utteranceCounter}"
+        activeUtteranceId = utteranceId
+        unlockAfterUtterance = releaseInputOnDone
+        viewModel.music.setSpeechDucking(true)
+        uiHandler.removeCallbacks(resetSpeechVolume)
+        uiHandler.postDelayed(resetSpeechVolume, 40_000L)
+        val queued = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, Bundle(), utteranceId)
+        if (queued != TextToSpeech.SUCCESS) finishUtterance(utteranceId)
+    }
+
+    private fun finishUtterance(id: String?) {
+        if (id == null || id != activeUtteranceId) return
+        activeUtteranceId = null
+        uiHandler.removeCallbacks(resetSpeechVolume)
+        viewModel.music.setSpeechDucking(false)
+        if (unlockAfterUtterance) setInputState(true)
+        unlockAfterUtterance = false
     }
 
     override fun onResume() {
         super.onResume()
         isAppInForeground = true
+        startBulletins()
+        startTrackFacts()
         exitUnlocked = false
         allowTemporaryExternalIntent = false
         applyImmersiveFullscreen()
@@ -1002,7 +1229,8 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (::etUserInput.isInitialized) {
             HardwareKeyboardHelper.setupHardwareKeyboard(
                 editText = etUserInput,
-                onEnterPressed = { triggerSend() }
+                onEnterPressed = { triggerSend() },
+            forceDisableSoftKeyboard = false
             )
         }
     }
@@ -1047,10 +1275,14 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     override fun onStop() {
         super.onStop()
         isAppInForeground = false
+        bulletinJob?.cancel()
+        bulletinJob = null
+        factJob?.cancel()
+        factJob = null
         stopListening()
         if (::matrixView.isInitialized) matrixView.setAnimationRunning(false)
         if (::musicPanel.isInitialized) musicPanel.setPanelActive(false)
-        viewModel.music.pause()
+        if (::musicPanel.isInitialized) viewModel.music.pause()
     }
 
     override fun onDestroy() {
@@ -1060,9 +1292,10 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         aiJob?.cancel()
         artworkJob?.cancel()
         DriveSyncJob.unregisterNetworkObserver(applicationContext)
-        viewModel.music.onChange = null
+        if (::musicPanel.isInitialized) viewModel.music.onChange = null
         runCatching { speechRecognizer?.destroy() }
         if (::dialogueBox.isInitialized) dialogueBox.stopModemSoundLoop()
+        finishUtterance(activeUtteranceId)
         tts?.stop()
         tts?.shutdown()
     }
@@ -1133,6 +1366,29 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         setInputState(false)
 
         aiJob = lifecycleScope.launch {
+            if (factCommand.matches(input)) {
+                val track = viewModel.music.currentUri
+                val title = viewModel.music.currentTitle
+                val message = when {
+                    track == null || title == null -> "Pon una rola primero, Lily."
+                    !hasOnlineConnection(this@Skull) -> "Necesito Internet para buscar datos verificados de esa rola."
+                    else -> nextTrackFact(track, title) ?: "No encontré datos confiables de esa versión."
+                }
+                sayDownloadStatus(message)
+                return@launch
+            }
+            val weather = weatherCommand.matchEntire(input)
+            if (weather != null || newsCommand.matches(input)) {
+                val response = if (!hasOnlineConnection(this@Skull)) {
+                    "Necesito Internet para consultar eso, Lily."
+                } else {
+                    val city = weather?.groupValues?.get(1)?.ifBlank { null }
+                    fetchBulletin { if (weather == null) headlines() else this.weather(city) }
+                        ?: "No pude consultar la información en este momento."
+                }
+                sayDownloadStatus(response)
+                return@launch
+            }
             val command = RoadChat.command(input)
             val query = RoadChat.downloadQuery(input)
             if (query != null || (awaitingDownloadTitle && command == null)) {
@@ -1273,7 +1529,5 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private companion object {
-        const val UTTERANCE_CHAT = "MonChatUtterance"
-        const val UTTERANCE_ANNOUNCE = "MonAnnounceUtterance"
     }
 }
