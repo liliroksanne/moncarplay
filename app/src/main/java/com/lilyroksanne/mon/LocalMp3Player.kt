@@ -64,6 +64,17 @@ internal class LocalMp3Player(
     val positionLabel: String get() = if (library.isEmpty()) "" else "${index + 1} / ${library.size}"
     val isActive: Boolean get() = playWhenReady
     val audioSessionId: Int get() = runCatching { player?.audioSessionId ?: 0 }.getOrDefault(0)
+    val durationMs: Int
+        get() = if (ready) runCatching { player?.duration?.coerceAtLeast(0) ?: 0 }.getOrDefault(0) else 0
+    val currentPositionMs: Int
+        get() = if (ready) runCatching { player?.currentPosition?.coerceAtLeast(0) ?: 0 }.getOrDefault(0) else 0
+
+    fun seekTo(positionMs: Int) {
+        if (!ready) return
+        val maxDuration = durationMs
+        val target = if (maxDuration > 0) positionMs.coerceIn(0, maxDuration) else positionMs.coerceAtLeast(0)
+        runCatching { player?.seekTo(target) }
+    }
 
     init {
         val saved = runCatching { JSONArray(preferences.getString("tracks", "[]") ?: "[]") }

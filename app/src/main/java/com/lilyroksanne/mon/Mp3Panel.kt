@@ -7,7 +7,8 @@ import android.graphics.Color
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.graphics.drawable.RippleDrawable
+import android.os.Handler
+import android.os.Looper
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
@@ -16,16 +17,19 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.SeekBar
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
+import java.util.Locale
 
 /**
- * Cyberpunk Left Panel containing:
- * - Full-panel album artwork background + dark neon scrim (NOT behind the avatar)
- * - Linux console system status header (clock/date, Wi-Fi, BT, Volume, Battery/RAM)
- * - Music info + real-time audio frequency bars (CyberVisualizerView)
- * - Playback controls + Hablar voice button
- * - Bottom Drive background sync progress / success / error diagnostic bar
+ * Cyberpunk Left Panel optimized for low-RAM CarPlay head units:
+ * - Album artwork rendered directly on the left panel with low-overdraw alpha (no extra scrim view)
+ * - Large Linux console clock & date + Wi-Fi/BT/Vol/RAM header
+ * - Track title + interactive song progress bar (SeekBar + mm:ss timers)
+ * - Optimized 12-bar frequency visualizer
+ * - Playback controls + Hablar button
+ * - Bottom Drive background sync progress / error / success diagnostic bar
  */
 internal class Mp3Panel(
     context: Context,
@@ -33,7 +37,7 @@ internal class Mp3Panel(
     microphone: View,
     private val onPlayButtonTap: () -> Boolean,
     private val retrySync: () -> Unit,
-    private val onMusicChanged: () -> Unit,
+    private val onMusicChanged: (Mp3Panel) -> Unit,
     addFiles: () -> Unit
 ) : FrameLayout(context) {
 
@@ -46,24 +50,32 @@ internal class Mp3Panel(
 
     private var currentCoverBitmap: Bitmap? = null
     private var sync = DriveSyncStatus.State()
+    private var panelActive = false
+    private var isUserSeeking = false
 
+    private val progressHandler = Handler(Looper.getMainLooper())
+    private val progressTicker = object : Runnable {
+        override fun run() {
+            if (!panelActive) return
+            updateTrackProgress()
+            if (music.isActive) {
+                progressHandler.postDelayed(this, 500L)
+            }
+        }
+    }
+
+    // Single ImageView with alpha=0.34f over solid dark background eliminates an extra full-panel scrim overdraw pass
     private val coverView = ImageView(context).apply {
         scaleType = ImageView.ScaleType.CENTER_CROP
+        alpha = 0.34f
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
         colorFilter = ColorMatrixColorFilter(
             floatArrayOf(
-                0.28f, 0.25f, 0.08f, 0f, 4f,
-                0.10f, 0.22f, 0.16f, 0f, 6f,
-                0.30f, 0.42f, 0.28f, 0f, 16f,
+                0.35f, 0.25f, 0.10f, 0f, 0f,
+                0.10f, 0.28f, 0.20f, 0f, 0f,
+                0.35f, 0.45f, 0.35f, 0f, 10f,
                 0f, 0f, 0f, 1f, 0f
             )
-        )
-    }
-
-    private val coverScrim = View(context).apply {
-        background = GradientDrawable(
-            GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(0xD605020C.toInt(), 0xB8080414.toInt(), 0xEE04010A.toInt())
         )
     }
 
@@ -74,20 +86,54 @@ internal class Mp3Panel(
     private val statusHeader = CyberStatusHeader(context)
     private val visualizer = CyberVisualizerView(context)
 
-    private val track = label(16f, Color.WHITE).apply {
+    private val track = label(15f, Color.WHITE).apply {
         typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-        maxLines = 2
-        ellipsize = TextUtils.TruncateAt.END
-    }
-
-    private val status = label(11f, Color.rgb(180, 225, 245)).apply {
         maxLines = 1
         ellipsize = TextUtils.TruncateAt.END
     }
 
+    private val status = label(10.5f, Color.rgb(180, 225, 245)).apply {
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+    }
+
+    private val tvElapsed = label(10f, neonCyan).apply { text = "00:00" }
+    private val tvDuration = label(10f, Color.rgb(185, 165, 220)).apply { text = "00:00" }
+    private val trackSeekBar = SeekBar(context).apply {
+        max = 1000
+        progress = 0
+        progressTintList = ColorStateList.valueOf(neonCyan)
+        thumbTintList = ColorStateList.valueOf(neonMagenta)
+        progressBackgroundTintList = ColorStateList.valueOf(Color.argb(95, 181, 55, 242))
+        setPadding(dp(4), 0, dp(4), 0)
+        setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (fromUser) {
+                    val dur = music.durationMs
+                    if (dur > 0) {
+                        val targetMs = ((progress.toLong() * dur) / 1000L).toInt()
+                        tvElapsed.text = formatTime(targetMs)
+                    }
+                }
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {
+                isUserSeeking = true
+            }
+
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                isUserSeeking = false
+                val dur = music.durationMs
+                if (dur > 0 && seekBar != null) {
+                    val targetMs = ((seekBar.progress.toLong() * dur) / 1000L).toInt()
+                    music.seekTo(targetMs)
+                }
+            }
+        })
+    }
+
     private val previous = cyberButton("⏮", "Pista anterior", neonCyan) { music.step(-1) }
     private val toggle = cyberButton("▶", "Reproducir", neonMagenta) {
-        // Always check the secret exit sequence (3x Hablar + 1x Play) first!
         if (!onPlayButtonTap()) {
             if (music.currentTitle != null) {
                 if (music.isActive) music.pause() else music.play()
@@ -99,19 +145,19 @@ internal class Mp3Panel(
     private val library = cyberButton("BIBLIOTECA", "Abrir biblioteca por género", neonPurple, ::showLibrary)
 
     private val syncCardBorder = GradientDrawable().apply {
-        cornerRadius = dp(8).toFloat()
-        setColor(Color.argb(225, 8, 5, 18))
+        cornerRadius = dp(6).toFloat()
+        setColor(Color.rgb(8, 5, 18))
         setStroke(dp(1), neonCyan)
     }
 
-    private val syncTitle = label(11.5f, neonCyan).apply {
+    private val syncTitle = label(11f, neonCyan).apply {
         typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
         maxLines = 1
         ellipsize = TextUtils.TruncateAt.END
     }
 
-    private val syncNote = label(10.5f, Color.rgb(210, 215, 235)).apply {
-        maxLines = 2
+    private val syncNote = label(10f, Color.rgb(210, 215, 235)).apply {
+        maxLines = 1
         ellipsize = TextUtils.TruncateAt.END
     }
 
@@ -126,74 +172,82 @@ internal class Mp3Panel(
         setBackgroundColor(Color.rgb(6, 3, 14))
 
         addView(coverView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        addView(coverScrim, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
         val content = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(10), dp(8), dp(12), dp(8))
+            setPadding(dp(10), dp(6), dp(12), dp(6))
         }
 
-        // 1. Cyberpunk Linux Console System Header (replaces top status bar)
+        // 1. Large Linux Console Clock, Date & System Icons
         content.addView(
             statusHeader,
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
         )
 
-        // 2. Audio Deck Card
-        val deckHeader = label(10.5f, neonCyan).apply {
-            text = "// AUDIO_DECK :: FREQ_ANALYZER"
-            maxLines = 1
-        }
-        content.addView(
-            deckHeader,
-            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(8)
-            }
-        )
-
+        // 2. Track title & status
         content.addView(
             track,
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(2)
+                topMargin = dp(6)
             }
         )
         content.addView(
             status,
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(2)
+                topMargin = dp(1)
             }
         )
 
-        // Real-time Cyberpunk Frequency Bars
+        // 3. Song playback progress line (SeekBar + mm:ss)
+        val progressRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(tvElapsed, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+            addView(
+                trackSeekBar,
+                LinearLayout.LayoutParams(0, dp(22), 1f).apply {
+                    marginStart = dp(4)
+                    marginEnd = dp(4)
+                }
+            )
+            addView(tvDuration, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        }
+        content.addView(
+            progressRow,
+            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(4)
+            }
+        )
+
+        // 4. Optimized 12-bar Cyberpunk Frequency Visualizer
         content.addView(
             visualizer,
-            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(44)).apply {
-                topMargin = dp(6)
-                bottomMargin = dp(4)
+            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(36)).apply {
+                topMargin = dp(4)
+                bottomMargin = dp(2)
             }
         )
 
-        previous.textSize = 20f
-        toggle.textSize = 22f
-        next.textSize = 20f
-        addRow(content, previous, toggle, next, height = 52)
-        addRow(content, addMp3Btn, library, height = 40)
+        previous.textSize = 19f
+        toggle.textSize = 21f
+        next.textSize = 19f
+        addRow(content, previous, toggle, next, height = 46)
+        addRow(content, addMp3Btn, library, height = 36)
 
-        // 3. Hablar voice button directly in the left panel
+        // 5. Hablar voice button in the left panel
         content.addView(
             microphone,
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(8)
+                topMargin = dp(6)
             }
         )
 
-        // Flexible spacer pushes Drive diagnostic bar cleanly to bottom
         content.addView(View(context), LinearLayout.LayoutParams(1, 0, 1f))
 
-        // 4. Bottom Cyberpunk Drive Sync Progress & Diagnostic Bar
+        // 6. Bottom Drive Sync Progress & Diagnostic Bar
         val syncCard = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(8), dp(6), dp(8), dp(6))
+            setPadding(dp(8), dp(5), dp(8), dp(5))
             background = syncCardBorder
             isFocusable = true
             isClickable = true
@@ -202,9 +256,9 @@ internal class Mp3Panel(
             addView(syncTitle)
             addView(
                 syncProgress,
-                LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(6)).apply {
-                    topMargin = dp(4)
-                    bottomMargin = dp(4)
+                LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(5)).apply {
+                    topMargin = dp(3)
+                    bottomMargin = dp(3)
                 }
             )
             addView(syncNote)
@@ -212,7 +266,7 @@ internal class Mp3Panel(
         content.addView(
             syncCard,
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(6)
+                topMargin = dp(5)
             }
         )
 
@@ -241,12 +295,44 @@ internal class Mp3Panel(
     }
 
     fun setPanelActive(active: Boolean) {
-        if (active) statusHeader.start() else statusHeader.stop()
+        panelActive = active
+        if (active) {
+            statusHeader.start()
+            progressHandler.removeCallbacks(progressTicker)
+            progressHandler.post(progressTicker)
+        } else {
+            statusHeader.stop()
+            progressHandler.removeCallbacks(progressTicker)
+        }
         visualizer.setActive(active)
     }
 
     fun setUnlockHint(message: String?) {
         statusHeader.setUnlockHint(message)
+    }
+
+    private fun updateTrackProgress() {
+        if (isUserSeeking) return
+        val hasTrack = music.currentTitle != null
+        val duration = if (hasTrack) music.durationMs else 0
+        val position = if (hasTrack) music.currentPositionMs else 0
+        trackSeekBar.isEnabled = hasTrack && duration > 0
+        if (duration > 0) {
+            tvElapsed.text = formatTime(position)
+            tvDuration.text = formatTime(duration)
+            trackSeekBar.progress = ((position.toLong() * 1000L) / duration).toInt().coerceIn(0, 1000)
+        } else {
+            tvElapsed.text = "00:00"
+            tvDuration.text = "00:00"
+            trackSeekBar.progress = 0
+        }
+    }
+
+    private fun formatTime(ms: Int): String {
+        val totalSec = (ms / 1000).coerceAtLeast(0)
+        val min = totalSec / 60
+        val sec = totalSec % 60
+        return String.format(Locale.US, "%02d:%02d", min, sec)
     }
 
     fun renderSync(state: DriveSyncStatus.State) {
@@ -267,8 +353,7 @@ internal class Mp3Panel(
         syncProgress.isIndeterminate = state.busy && state.percent == null
         if (!syncProgress.isIndeterminate) {
             syncProgress.progress = state.percent ?: when (state.phase) {
-                DriveSyncStatus.Phase.COMPLETE -> 100
-                DriveSyncStatus.Phase.ERROR -> 100
+                DriveSyncStatus.Phase.COMPLETE, DriveSyncStatus.Phase.ERROR -> 100
                 else -> 0
             }
         }
@@ -282,12 +367,12 @@ internal class Mp3Panel(
         )
         syncNote.text = when {
             state.phase == DriveSyncStatus.Phase.DOWNLOADING -> "▼ ${state.title}"
-            state.phase == DriveSyncStatus.Phase.SEARCHING -> ">> Consultando carpeta pública..."
+            state.phase == DriveSyncStatus.Phase.SEARCHING -> ">> Buscando rolas en Drive..."
             state.errors.isNotEmpty() -> "✕ ${state.errors.last()}"
             state.downloaded.isNotEmpty() -> "✓ Descargó (${state.downloaded.size}): ${state.downloaded.last()}"
-            state.phase == DriveSyncStatus.Phase.WAITING -> "⏳ Sin Internet · toca para ver log"
-            state.phase == DriveSyncStatus.Phase.COMPLETE -> "✓ Sin rolas nuevas · toca para diagnóstico"
-            else -> ">> Toca para diagnosticar / sincronizar"
+            state.phase == DriveSyncStatus.Phase.WAITING -> "⏳ Sin Internet · toca para log"
+            state.phase == DriveSyncStatus.Phase.COMPLETE -> "✓ Al día · toca para diagnóstico"
+            else -> ">> Toca para diagnosticar / sync"
         }
     }
 
@@ -378,7 +463,6 @@ internal class Mp3Panel(
             "${music.currentGenre} · ${music.positionLabel} · ${if (music.isActive) "PLAYING" else "PAUSED"}"
         }
         previous.isEnabled = title != null
-        // IMPORTANT: toggle stays ALWAYS enabled so the 3x Hablar + 1x Play exit combo works even with 0 tracks!
         toggle.isEnabled = true
         toggle.alpha = if (title != null) 1f else 0.72f
         next.isEnabled = title != null
@@ -386,8 +470,14 @@ internal class Mp3Panel(
         toggle.text = if (music.isActive) "Ⅱ" else "▶"
         toggle.contentDescription = if (music.isActive) "Pausar" else "Reproducir"
 
+        updateTrackProgress()
+        progressHandler.removeCallbacks(progressTicker)
+        if (panelActive && music.isActive) {
+            progressHandler.postDelayed(progressTicker, 500L)
+        }
+
         visualizer.updateAudioState(music.isActive, music.audioSessionId)
-        onMusicChanged()
+        onMusicChanged(this)
     }
 
     private fun addRow(parent: LinearLayout, vararg buttons: Button, height: Int) {
@@ -403,7 +493,7 @@ internal class Mp3Panel(
         parent.addView(
             row,
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(6)
+                topMargin = dp(5)
             }
         )
     }
@@ -426,15 +516,14 @@ internal class Mp3Panel(
         typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
         contentDescription = description
         setTextColor(Color.WHITE)
-        val fill = GradientDrawable().apply {
+        background = GradientDrawable().apply {
             cornerRadius = dp(6).toFloat()
             color = ColorStateList(
                 arrayOf(intArrayOf(-android.R.attr.state_enabled), intArrayOf()),
-                intArrayOf(Color.argb(140, 22, 14, 34), Color.argb(215, 16, 8, 34))
+                intArrayOf(Color.rgb(20, 12, 32), Color.rgb(14, 7, 30))
             )
             setStroke(dp(1), strokeColor)
         }
-        background = RippleDrawable(ColorStateList.valueOf(0x4400F0FF), fill, null)
         minWidth = 0
         minimumWidth = 0
         minHeight = 0
@@ -446,4 +535,9 @@ internal class Mp3Panel(
     }
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()
+
+    override fun onDetachedFromWindow() {
+        super.onDetachedFromWindow()
+        progressHandler.removeCallbacks(progressTicker)
+    }
 }

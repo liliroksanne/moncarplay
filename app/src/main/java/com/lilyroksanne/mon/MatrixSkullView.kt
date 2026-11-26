@@ -2,7 +2,6 @@ package com.lilyroksanne.mon
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -13,15 +12,22 @@ import android.util.AttributeSet
 import android.view.View
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.drawable.toBitmap
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.sin
 import kotlin.random.Random
 
 /**
- * Low-RAM, zero-allocation-per-frame Matrix ASCII avatar view.
- * - Does NOT retain full-resolution Bitmaps in RAM after computing compact ByteArray luminance grids.
- * - Deduplicates repeated frame resource IDs.
- * - Draws characters with a preallocated CharArray(1) to eliminate String GC churn.
- * - Pauses rendering automatically when hidden or stopped.
+ * Ultra-optimized Matrix ASCII avatar view built for limited CarPlay hardware.
+ * Preserves ALL original animations (frame cycling, fade-in, Matrix shimmer,
+ * analog modem glitch, bizarre idle glitch) in a clean austere mode:
+ * - Row-batched canvas.drawText(charArray, 0, cols, ...) cuts draw calls by ~50x.
+ * - Precomputes compact ByteArray luminance maps asynchronously off the UI thread.
+ * - Zero allocations in onDraw() and austere ~9.5 FPS frame pacing.
  */
 class MatrixSkullView @JvmOverloads constructor(
     context: Context,
@@ -38,34 +44,33 @@ class MatrixSkullView @JvmOverloads constructor(
     var skullAlpha: Int = 255
         set(value) { field = value; updatePaints() }
 
-    var initialFadeDurationMillis: Long = 1500L
-    var frameIntervalMillis: Long = 65L // ~15 FPS: smooth retro feel with ~40% less CPU
+    var initialFadeDurationMillis: Long = 1400L
+    var frameIntervalMillis: Long = 105L // ~9.5 FPS austere smooth Matrix animation
     var matrixChars: String = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@#$%&*+|@-/\\<>"
 
     private var isModemSoundActive = false
 
-    var minWaitSeconds: Float = 0.25f
-    var maxWaitSeconds: Float = 0.65f
+    var minWaitSeconds: Float = 0.45f
+    var maxWaitSeconds: Float = 0.95f
 
     private val asciiRamp = " .:-=+*#%@AYys"
-    private val charBuf = CharArray(1)
 
     private val paintText = Paint().apply {
         typeface = Typeface.MONOSPACE
         isAntiAlias = false
-        textSize = 24f
+        textSize = 26f
     }
 
     private val paintSkull = Paint().apply {
         typeface = Typeface.MONOSPACE
         isAntiAlias = false
-        textSize = 24f
+        textSize = 26f
     }
 
     private val paintGlitch = Paint().apply {
         typeface = Typeface.MONOSPACE
         isAntiAlias = false
-        textSize = 24f
+        textSize = 26f
         color = Color.WHITE
     }
 
@@ -74,29 +79,43 @@ class MatrixSkullView @JvmOverloads constructor(
     private var bizarreGlitchEndTime = 0L
 
     private var frameResIds: List<Int> = emptyList()
+    @Volatile
     private var grayMapsList: List<ByteArray> = emptyList()
+    @Volatile
     private var gridRows = 0
+    @Volatile
     private var gridCols = 0
-    private var cachedCharWidth = 14f
-    private var cachedCharHeight = 28.8f
+    private var cachedCharWidth = 15f
+    private var cachedCharHeight = 31.2f
     private var currentFrameIndex = 0
 
+    // Preallocated row buffers for 1-call-per-row batch drawing (zero allocations in onDraw)
+    private var matrixRowBuf = CharArray(0)
+    private var skullRowBuf = CharArray(0)
+
     private val handler = Handler(Looper.getMainLooper())
+    private val buildScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var buildJob: Job? = null
     private var viewCreationTime = System.currentTimeMillis()
     private var nextFrameSwitchTime = 0L
-    private var isAnimationRunning = false
+
+    private var wantsAnimation = false
+    private var isLoopPosted = false
 
     private val runnable = object : Runnable {
         override fun run() {
-            if (!isAnimationRunning) return
+            if (!isLoopPosted) return
             val now = System.currentTimeMillis()
-            if (grayMapsList.isNotEmpty() && now >= nextFrameSwitchTime) {
-                currentFrameIndex = (currentFrameIndex + 1) % grayMapsList.size
+            val maps = grayMapsList
+            if (maps.isNotEmpty() && now >= nextFrameSwitchTime) {
+                currentFrameIndex = (currentFrameIndex + 1) % maps.size
                 val randomSeconds = Random.nextDouble(minWaitSeconds.toDouble(), maxWaitSeconds.toDouble())
                 nextFrameSwitchTime = now + (randomSeconds * 1000).toLong()
             }
             invalidate()
-            handler.postDelayed(this, frameIntervalMillis)
+            if (isLoopPosted) {
+                handler.postDelayed(this, frameIntervalMillis)
+            }
         }
     }
 
@@ -105,11 +124,18 @@ class MatrixSkullView @JvmOverloads constructor(
     }
 
     fun setAnimationRunning(running: Boolean) {
-        if (isAnimationRunning == running) return
-        isAnimationRunning = running
-        handler.removeCallbacks(runnable)
-        if (running && isAttachedToWindow && visibility == VISIBLE) {
+        wantsAnimation = running
+        syncAnimationLoop()
+    }
+
+    private fun syncAnimationLoop() {
+        val shouldRun = wantsAnimation && isAttachedToWindow && windowVisibility == VISIBLE && visibility == VISIBLE
+        if (shouldRun && !isLoopPosted) {
+            isLoopPosted = true
             handler.post(runnable)
+        } else if (!shouldRun && isLoopPosted) {
+            isLoopPosted = false
+            handler.removeCallbacks(runnable)
         }
     }
 
@@ -137,75 +163,68 @@ class MatrixSkullView @JvmOverloads constructor(
         currentFrameIndex = 0
         viewCreationTime = System.currentTimeMillis()
         nextFrameSwitchTime = viewCreationTime + 500L
-        invalidate()
-    }
-
-    private fun processBitmapsOnce() {
-        if (frameResIds.isEmpty() || width <= 0 || height <= 0) return
-
-        cachedCharWidth = paintText.measureText("W").coerceAtLeast(1f)
-        cachedCharHeight = (paintText.textSize * 1.2f).coerceAtLeast(1f)
-
-        val targetCols = (width / cachedCharWidth).toInt()
-        val targetRows = (height / cachedCharHeight).toInt()
-        if (targetCols <= 0 || targetRows <= 0) return
-
-        gridCols = targetCols
-        gridRows = targetRows
-
-        val cacheByResId = HashMap<Int, ByteArray>()
-        val result = ArrayList<ByteArray>(frameResIds.size)
-
-        for (resId in frameResIds) {
-            val existing = cacheByResId[resId]
-            if (existing != null) {
-                result.add(existing)
-                continue
-            }
-
-            val bmp = decodeCompactBitmap(resId, targetCols, targetRows) ?: continue
-            val grayMap = try {
-                buildGrayMap(bmp, targetCols, targetRows)
-            } finally {
-                if (!bmp.isRecycled) bmp.recycle()
-            }
-            cacheByResId[resId] = grayMap
-            result.add(grayMap)
+        if (width > 0 && height > 0) {
+            scheduleAsyncBuild(width, height)
         }
-
-        grayMapsList = result
     }
 
-    private fun decodeCompactBitmap(resId: Int, targetCols: Int, targetRows: Int): Bitmap? {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeResource(resources, resId, bounds)
-        if (bounds.outWidth > 0 && bounds.outHeight > 0) {
-            val opts = BitmapFactory.Options().apply {
-                inPreferredConfig = Bitmap.Config.RGB_565
-                var sample = 1
-                while (bounds.outWidth / (sample * 2) >= targetCols * 2 &&
-                    bounds.outHeight / (sample * 2) >= targetRows * 2
-                ) {
-                    sample *= 2
+    private fun scheduleAsyncBuild(w: Int, h: Int) {
+        if (frameResIds.isEmpty() || w <= 0 || h <= 0) return
+        val idsSnapshot = frameResIds
+        val charW = paintText.measureText("W").coerceAtLeast(1f)
+        val charH = (paintText.textSize * 1.2f).coerceAtLeast(1f)
+        val targetCols = (w / charW).toInt().coerceIn(1, 90)
+        val targetRows = (h / charH).toInt().coerceIn(1, 60)
+
+        cachedCharWidth = charW
+        cachedCharHeight = charH
+
+        buildJob?.cancel()
+        buildJob = buildScope.launch {
+            val cacheByResId = HashMap<Int, ByteArray>()
+            val result = ArrayList<ByteArray>(idsSnapshot.size)
+            for (resId in idsSnapshot) {
+                val existing = cacheByResId[resId]
+                if (existing != null) {
+                    result.add(existing)
+                    continue
                 }
-                inSampleSize = sample
+                val drawable = ContextCompat.getDrawable(context, resId) ?: continue
+                val bmp = drawable.toBitmap()
+                val grayMap = try {
+                    buildGrayMap(bmp, targetCols, targetRows, charW, charH)
+                } finally {
+                    if (!bmp.isRecycled) bmp.recycle()
+                }
+                cacheByResId[resId] = grayMap
+                result.add(grayMap)
             }
-            BitmapFactory.decodeResource(resources, resId, opts)?.let { return it }
+            withContext(Dispatchers.Main) {
+                gridCols = targetCols
+                gridRows = targetRows
+                if (matrixRowBuf.size != targetCols) {
+                    matrixRowBuf = CharArray(targetCols)
+                    skullRowBuf = CharArray(targetCols)
+                }
+                grayMapsList = result
+                invalidate()
+            }
         }
-        return ContextCompat.getDrawable(context, resId)?.toBitmap(
-            width = targetCols.coerceAtLeast(1),
-            height = targetRows.coerceAtLeast(1),
-            config = Bitmap.Config.RGB_565
-        )
     }
 
-    private fun buildGrayMap(bmp: Bitmap, targetCols: Int, targetRows: Int): ByteArray {
+    private fun buildGrayMap(
+        bmp: Bitmap,
+        targetCols: Int,
+        targetRows: Int,
+        charW: Float,
+        charH: Float
+    ): ByteArray {
         val scale = minOf(
-            targetCols * cachedCharWidth / bmp.width,
-            targetRows * cachedCharHeight / bmp.height
+            targetCols * charW / bmp.width,
+            targetRows * charH / bmp.height
         )
-        val scaledWidth = (bmp.width * scale / cachedCharWidth).toInt().coerceIn(1, targetCols)
-        val scaledHeight = (bmp.height * scale / cachedCharHeight).toInt().coerceIn(1, targetRows)
+        val scaledWidth = (bmp.width * scale / charW).toInt().coerceIn(1, targetCols)
+        val scaledHeight = (bmp.height * scale / charH).toInt().coerceIn(1, targetRows)
 
         val scaledBitmap = Bitmap.createScaledBitmap(bmp, scaledWidth, scaledHeight, true)
         val grayMap = ByteArray(targetRows * targetCols) { 0xFF.toByte() }
@@ -220,11 +239,16 @@ class MatrixSkullView @JvmOverloads constructor(
                 val srcOffset = y * scaledWidth
                 for (x in 0 until scaledWidth) {
                     val pixel = pixels[srcOffset + x]
-                    val red = (pixel shr 16) and 0xFF
-                    val green = (pixel shr 8) and 0xFF
-                    val blue = pixel and 0xFF
-                    val gray = (red * 77 + green * 150 + blue * 29) shr 8
-                    grayMap[rowOffset + x] = gray.toByte()
+                    val alpha = (pixel ushr 24) and 0xFF
+                    if (alpha < 16) {
+                        grayMap[rowOffset + x] = 0xFF.toByte()
+                    } else {
+                        val red = (pixel shr 16) and 0xFF
+                        val green = (pixel shr 8) and 0xFF
+                        val blue = pixel and 0xFF
+                        val gray = (red * 77 + green * 150 + blue * 29) shr 8
+                        grayMap[rowOffset + x] = gray.toByte()
+                    }
                 }
             }
         } finally {
@@ -235,35 +259,34 @@ class MatrixSkullView @JvmOverloads constructor(
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        grayMapsList = emptyList()
+        if (w > 0 && h > 0) {
+            scheduleAsyncBuild(w, h)
+        }
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        setAnimationRunning(true)
+        syncAnimationLoop()
     }
 
     override fun onWindowVisibilityChanged(visibility: Int) {
         super.onWindowVisibilityChanged(visibility)
-        setAnimationRunning(visibility == VISIBLE)
+        syncAnimationLoop()
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        syncAnimationLoop()
     }
 
     override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-
-        if (grayMapsList.isEmpty()) {
-            processBitmapsOnce()
-            if (grayMapsList.isEmpty()) return
-        }
-
-        if (currentFrameIndex >= grayMapsList.size) {
-            currentFrameIndex = 0
-        }
-
-        val currentGrayMap = grayMapsList[currentFrameIndex]
+        val maps = grayMapsList
         val rows = gridRows
         val cols = gridCols
-        if (rows <= 0 || cols <= 0) return
+        if (maps.isEmpty() || rows <= 0 || cols <= 0 || matrixRowBuf.size < cols) return
+
+        if (currentFrameIndex >= maps.size) currentFrameIndex = 0
+        val currentGrayMap = maps[currentFrameIndex]
 
         val currentTime = System.currentTimeMillis()
         val elapsed = currentTime - viewCreationTime
@@ -274,89 +297,100 @@ class MatrixSkullView @JvmOverloads constructor(
 
         if (idleMillis > idleThresholdMillis) {
             if (!isBizarreIdleGlitchActive && currentTime > bizarreGlitchEndTime) {
-                if (Random.nextFloat() < 0.05f) {
+                if (Random.nextFloat() < 0.06f) {
                     isBizarreIdleGlitchActive = true
-                    bizarreGlitchEndTime = currentTime + Random.nextLong(1000L, 2700L)
+                    bizarreGlitchEndTime = currentTime + Random.nextLong(1000L, 2500L)
                 }
             } else if (isBizarreIdleGlitchActive && currentTime > bizarreGlitchEndTime) {
                 isBizarreIdleGlitchActive = false
-                bizarreGlitchEndTime = currentTime + Random.nextLong(3000L, 7000L)
+                bizarreGlitchEndTime = currentTime + Random.nextLong(3500L, 7500L)
             }
         } else {
             isBizarreIdleGlitchActive = false
             bizarreGlitchEndTime = 0L
         }
 
-        val charWidth = cachedCharWidth
         val charHeight = cachedCharHeight
         val rampLen = asciiRamp.length
         val matrixLen = matrixChars.length
 
         val analogInterferenceActive = isModemSoundActive && Random.nextFloat() < 0.4f
         val glitchBlockStartY = if (analogInterferenceActive) Random.nextInt(0, rows) else -1
-        val glitchBlockHeight = if (analogInterferenceActive) Random.nextInt(2, 10) else 0
-        val analogShift = if (analogInterferenceActive) (Random.nextFloat() * 80 - 40).toInt() else 0
+        val glitchBlockHeight = if (analogInterferenceActive) Random.nextInt(2, 8) else 0
+        val analogShift = if (analogInterferenceActive) (Random.nextFloat() * 64f - 32f) else 0f
         val useGlitchColor = analogInterferenceActive && Random.nextFloat() < 0.3f
 
-        val bizarreInterferenceActive = isBizarreIdleGlitchActive && Random.nextFloat() < 0.1f
+        val bizarreInterferenceActive = isBizarreIdleGlitchActive && Random.nextFloat() < 0.12f
         val bizarreInvertMap = isBizarreIdleGlitchActive && Random.nextBoolean()
         val bizarreAsciiShift = if (isBizarreIdleGlitchActive) Random.nextInt(0, rampLen) else 0
 
         for (y in 0 until rows) {
             val isRowGlitched = analogInterferenceActive && y >= glitchBlockStartY && y < (glitchBlockStartY + glitchBlockHeight)
-            val bizarreWaveShift = if (bizarreInterferenceActive) (sin(y / 5.0) * 40).toInt() else 0
-            val currentAnalogShift = if (isRowGlitched) analogShift else 0
+            val bizarreWaveShift = if (bizarreInterferenceActive) (sin(y / 5.0) * 32.0).toFloat() else 0f
+            val rowShiftX = (if (isRowGlitched) analogShift else 0f) + bizarreWaveShift
             val posY = y * charHeight + charHeight
             val rowOffset = y * cols
 
-            for (x in 0 until cols) {
-                val rawGray = currentGrayMap[rowOffset + x].toInt() and 0xFF
-                val baseGray = if (bizarreInvertMap) 255 - rawGray else rawGray
-                val posX = x * charWidth + currentAnalogShift + bizarreWaveShift
+            var hasMatrixChars = false
+            var hasSkullChars = false
 
-                if (Random.nextFloat() < 0.13f) {
-                    charBuf[0] = matrixChars[Random.nextInt(matrixLen)]
-                    canvas.drawText(charBuf, 0, 1, posX, posY, paintText)
+            for (x in 0 until cols) {
+                if (Random.nextFloat() < 0.11f) {
+                    matrixRowBuf[x] = matrixChars[Random.nextInt(matrixLen)]
+                    hasMatrixChars = true
+                } else {
+                    matrixRowBuf[x] = ' '
                 }
 
-                if (baseGray < 240) {
-                    val noise = (Random.nextFloat() * 12f - 6f).toInt()
-                    val dynamicGray = (baseGray + noise).coerceIn(0, 255)
+                val rawGray = currentGrayMap[rowOffset + x].toInt() and 0xFF
+                val baseGray = if (bizarreInvertMap) 255 - rawGray else rawGray
 
+                if (baseGray < 240) {
+                    val noise = Random.nextInt(-5, 6)
+                    val dynamicGray = (baseGray + noise).coerceIn(0, 255)
                     var index = (dynamicGray * (rampLen - 1)) / 255
                     if (isBizarreIdleGlitchActive) {
                         index = (index + bizarreAsciiShift) % rampLen
                     }
 
-                    val constantInterference = if (Random.nextFloat() < 0.25f) {
-                        Random.nextFloat() * 0.4f + 0.5f
-                    } else {
-                        Random.nextFloat() * 0.15f + 0.85f
-                    }
-                    val fadeGlitchFactor = if (isModemSoundActive && Random.nextFloat() < 0.75f) 0.1f else 1.0f
-                    val bizarreFadeFactor = if (bizarreInterferenceActive && Random.nextFloat() < 0.5f) 0.0f else 1.0f
+                    val constantInterference = if (Random.nextFloat() < 0.22f) 0.72f else 0.94f
+                    val fadeGlitchFactor = if (isModemSoundActive && Random.nextFloat() < 0.7f) 0.15f else 1.0f
+                    val bizarreFadeFactor = if (bizarreInterferenceActive && Random.nextFloat() < 0.45f) 0.0f else 1.0f
                     val combinedVisibility = initialFadeFactor * constantInterference * fadeGlitchFactor * bizarreFadeFactor
 
                     if (Random.nextFloat() < combinedVisibility) {
-                        val activePaint = if (isRowGlitched && useGlitchColor) {
-                            paintGlitch.color = if (Random.nextBoolean()) Color.WHITE else Color.RED
-                            paintGlitch
-                        } else if (bizarreInterferenceActive) {
-                            paintGlitch.color = if (Random.nextFloat() < 0.05f) 0xFF00FF41.toInt() else skullColor
-                            paintGlitch
-                        } else {
-                            paintSkull
-                        }
-                        charBuf[0] = asciiRamp[index]
-                        canvas.drawText(charBuf, 0, 1, posX, posY, activePaint)
+                        skullRowBuf[x] = asciiRamp[index]
+                        hasSkullChars = true
+                    } else {
+                        skullRowBuf[x] = ' '
                     }
+                } else {
+                    skullRowBuf[x] = ' '
                 }
+            }
+
+            if (hasMatrixChars) {
+                canvas.drawText(matrixRowBuf, 0, cols, rowShiftX, posY, paintText)
+            }
+            if (hasSkullChars) {
+                val activePaint = if (isRowGlitched && useGlitchColor) {
+                    paintGlitch.color = if (Random.nextBoolean()) Color.WHITE else Color.RED
+                    paintGlitch
+                } else if (bizarreInterferenceActive) {
+                    paintGlitch.color = if (Random.nextFloat() < 0.15f) 0xFF00FF41.toInt() else skullColor
+                    paintGlitch
+                } else {
+                    paintSkull
+                }
+                canvas.drawText(skullRowBuf, 0, cols, rowShiftX, posY, activePaint)
             }
         }
     }
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
-        setAnimationRunning(false)
+        isLoopPosted = false
+        handler.removeCallbacks(runnable)
+        buildJob?.cancel()
     }
 }

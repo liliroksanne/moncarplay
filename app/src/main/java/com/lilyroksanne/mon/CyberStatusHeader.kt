@@ -24,14 +24,14 @@ import java.util.Locale
 
 /**
  * Cyberpunk Linux-console system header placed at the top of the left panel.
- * Replaces the hidden Android system status bar with live Wi-Fi, Bluetooth,
- * power/volume/RAM telemetry, and a Linux terminal date/time readout.
+ * Features a large, easy-to-read clock and Linux date, plus live Wi-Fi, Bluetooth,
+ * volume, battery/RAM telemetry sampled at a low frequency to save CarPlay CPU/RAM.
  */
 internal class CyberStatusHeader(context: Context) : LinearLayout(context) {
 
     private val handler = Handler(Looper.getMainLooper())
     private val clockFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
-    private val dateFormat = SimpleDateFormat("EEE yyyy-MM-dd", Locale("es", "MX"))
+    private val dateFormat = SimpleDateFormat("EEE dd MMM yyyy", Locale("es", "MX"))
     private val dateBuf = Date()
     private val memInfo = ActivityManager.MemoryInfo()
 
@@ -39,20 +39,19 @@ internal class CyberStatusHeader(context: Context) : LinearLayout(context) {
     private val audioManager = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val activityManager = context.applicationContext.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
 
-    private val tvPrompt: TextView
     private val tvClock: TextView
+    private val tvDate: TextView
     private val tvTelemetry: TextView
     private val tvLockHint: TextView
 
     private var active = false
     private var tickCount = 0
-    private var cachedTelemetry = "WIFI:--  BT:--  VOL:--"
 
     private val ticker = object : Runnable {
         override fun run() {
             if (!active) return
             updateClock()
-            if (tickCount % 3 == 0) {
+            if (tickCount % 5 == 0) {
                 updateTelemetry()
             }
             tickCount++
@@ -64,24 +63,25 @@ internal class CyberStatusHeader(context: Context) : LinearLayout(context) {
         orientation = VERTICAL
         setPadding(dp(8), dp(6), dp(8), dp(6))
         background = GradientDrawable().apply {
-            setColor(Color.argb(215, 7, 4, 16))
+            setColor(Color.rgb(7, 4, 16))
             setStroke(dp(1), Color.rgb(0, 210, 235))
             cornerRadius = dp(6).toFloat()
         }
 
-        tvPrompt = TextView(context).apply {
-            text = "root@mon-carplay:~# sys --live"
-            textSize = 10f
-            typeface = Typeface.MONOSPACE
-            setTextColor(Color.rgb(57, 255, 20))
+        tvClock = TextView(context).apply {
+            textSize = 26f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(Color.rgb(0, 240, 255))
+            includeFontPadding = false
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
 
-        tvClock = TextView(context).apply {
-            textSize = 15f
+        tvDate = TextView(context).apply {
+            textSize = 13.5f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            setTextColor(Color.rgb(0, 240, 255))
+            setTextColor(Color.rgb(57, 255, 20))
+            includeFontPadding = false
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
@@ -95,16 +95,26 @@ internal class CyberStatusHeader(context: Context) : LinearLayout(context) {
         }
 
         tvLockHint = TextView(context).apply {
-            textSize = 10f
-            typeface = Typeface.MONOSPACE
+            textSize = 10.5f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             setTextColor(Color.rgb(255, 184, 0))
             maxLines = 1
             visibility = GONE
         }
 
-        addView(tvPrompt)
         addView(tvClock)
-        addView(tvTelemetry)
+        addView(
+            tvDate,
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(2)
+            }
+        )
+        addView(
+            tvTelemetry,
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(3)
+            }
+        )
         addView(tvLockHint)
 
         updateClock()
@@ -135,9 +145,8 @@ internal class CyberStatusHeader(context: Context) : LinearLayout(context) {
 
     private fun updateClock() {
         dateBuf.time = System.currentTimeMillis()
-        val time = clockFormat.format(dateBuf)
-        val date = dateFormat.format(dateBuf).uppercase(Locale("es", "MX"))
-        tvClock.text = "[$time] $date"
+        tvClock.text = clockFormat.format(dateBuf)
+        tvDate.text = "mon@carplay:~$ ${dateFormat.format(dateBuf).uppercase(Locale("es", "MX"))}"
     }
 
     private fun updateTelemetry() {
@@ -145,8 +154,7 @@ internal class CyberStatusHeader(context: Context) : LinearLayout(context) {
         val btLabel = readBluetoothLabel()
         val volLabel = readVolumeLabel()
         val pwrLabel = readPowerOrRamLabel()
-        cachedTelemetry = "$netLabel  $btLabel  $volLabel  $pwrLabel"
-        tvTelemetry.text = cachedTelemetry
+        tvTelemetry.text = "$netLabel  $btLabel  $volLabel  $pwrLabel"
     }
 
     private fun readNetworkLabel(): String {
@@ -156,10 +164,7 @@ internal class CyberStatusHeader(context: Context) : LinearLayout(context) {
             return "NET:OFF"
         }
         return when {
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> {
-                val bars = readWifiBars()
-                "WIFI:$bars"
-            }
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "WIFI:${readWifiBars()}"
             caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "4G:ON"
             caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ETH:ON"
             else -> "NET:ON"

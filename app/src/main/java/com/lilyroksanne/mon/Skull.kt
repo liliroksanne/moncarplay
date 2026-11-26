@@ -12,7 +12,6 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.graphics.drawable.RippleDrawable
 import android.media.AudioAttributes
 import android.os.Build
 import android.os.Bundle
@@ -53,6 +52,7 @@ import com.lilyroksanne.mon.util.MonLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -102,6 +102,9 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     private val TAG = "SkullActivity"
     private val viewModel: MainViewModel by viewModels()
 
+    private lateinit var screenContainer: FrameLayout
+    private lateinit var dashboard: LinearLayout
+    private var bootOverlay: CyberBootOverlay? = null
     private lateinit var matrixView: MatrixSkullView
     private lateinit var musicPanel: Mp3Panel
     private lateinit var dialogueBox: MatrixDialogueBox
@@ -129,6 +132,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var artworkJob: Job? = null
     private var isAppInForeground = false
     private var isWideLayout = true
+    private var isBootComplete = false
 
     // === KIOSK EXIT LOCK STATE (3x Hablar + 1x Play) ===
     private val uiHandler = Handler(Looper.getMainLooper())
@@ -159,20 +163,84 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        MonLogger.init(this)
 
         configureLockscreenAndFullscreen()
         registerBackBlocker()
 
         sharedPreferences = getSharedPreferences("MonPrefs", Context.MODE_PRIVATE)
-        tts = TextToSpeech(this, this)
-        initializeSpeechRecognizer()
 
+        // Show the lightweight Linux boot terminal IMMEDIATELY so CarPlay NEVER renders a black screen
+        screenContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.rgb(4, 3, 10))
+        }
+        val boot = CyberBootOverlay(this).apply {
+            pushStep(8, "[ 0.05 ] Iniciando kernel MON-CARPLAY OS...")
+        }
+        bootOverlay = boot
+        screenContainer.addView(
+            boot,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        setContentView(screenContainer)
+        applyImmersiveFullscreen()
+
+        // Phased boot initialization keeps the main thread responsive on limited 2-4GB CarPlay units
+        lifecycleScope.launch {
+            delay(180L)
+            boot.pushStep(20, "[ 0.22 ] [ OK ] Preparando subsistema de logs y memoria...")
+            withContext(Dispatchers.IO) { MonLogger.init(this@Skull) }
+
+            delay(220L)
+            boot.pushStep(38, "[ 0.45 ] [ OK ] Construyendo interfaz Cyberpunk + audio...")
+            buildMainDashboard(savedInstanceState == null)
+
+            delay(240L)
+            boot.pushStep(58, "[ 0.72 ] [ OK ] Inicializando motor de voz femenina (TTS)...")
+            tts = TextToSpeech(this@Skull, this@Skull)
+            initializeSpeechRecognizer()
+
+            delay(240L)
+            boot.pushStep(76, "[ 1.05 ] [ OK ] Cargando historial de chat y biblioteca...")
+            val history = viewModel.memoryRepo.getLastChatMessages(12)
+            if (history.isNotEmpty()) {
+                sentMessagesHistory.addAll(history)
+                tvLastMessages.visibility = View.VISIBLE
+                val filteredHistory = sentMessagesHistory.filter { it.startsWith("lily") }
+                tvLastMessages.text = filteredHistory.takeLast(2).joinToString("\n")
+            }
+
+            delay(240L)
+            boot.pushStep(92, "[ 1.38 ] [ OK ] Enlazando servicio Drive en segundo plano...")
+            DriveSyncStatus.restore(applicationContext)
+            DriveSyncJob.registerNetworkObserver(applicationContext)
+            observeDriveSync()
+
+            delay(260L)
+            boot.pushStep(100, "[ 1.70 ] [ OK ] Tablero listo. Arrancando avatar Matrix...")
+            delay(220L)
+
+            finishBootSequence()
+            DriveSyncJob.start(applicationContext, force = true)
+        }
+    }
+
+    private fun buildMainDashboard(shouldHandleSharedIntent: Boolean) {
         val density = resources.displayMetrics.density
         val dpToPx = { dp: Int -> (dp * density).toInt() }
         val dpToPxf = { dp: Float -> dp * density }
 
-        val dashboard = LinearLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        val screenW = resources.displayMetrics.widthPixels
+        val screenH = resources.displayMetrics.heightPixels
+        isWideLayout = screenW >= dpToPx(520) && screenW > screenH
+        val initialPanelW = (screenW * 0.36f).toInt().coerceIn(dpToPx(260), dpToPx(420))
+
+        dashboard = LinearLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            orientation = if (isWideLayout) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+        }
         val rootLayout = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
 
         // Right panel keeps pure Matrix avatar background (album art lives in the left panel!)
@@ -182,9 +250,9 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
-            frameIntervalMillis = 65L
-            minWaitSeconds = 0.45f
-            maxWaitSeconds = 0.9f
+            frameIntervalMillis = 105L // Austere smooth Matrix animation for CarPlay
+            minWaitSeconds = 0.5f
+            maxWaitSeconds = 0.95f
             setImageFrames(
                 listOf(
                     R.drawable.lily_idle_1,
@@ -199,28 +267,27 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         micButton = Button(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dpToPx(64)
+                dpToPx(54)
             )
             text = "HABLAR"
             contentDescription = "Hablar con Mon"
             isAllCaps = false
-            textSize = 17f
+            textSize = 16f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             setTextColor(Color.WHITE)
             val micIcon = ContextCompat.getDrawable(this@Skull, R.drawable.ic_mic_mon)
             setCompoundDrawablesWithIntrinsicBounds(micIcon, null, null, null)
             compoundDrawablePadding = dpToPx(8)
             gravity = Gravity.CENTER
-            setPadding(dpToPx(14), dpToPx(8), dpToPx(14), dpToPx(8))
-            val fill = GradientDrawable().apply {
-                cornerRadius = dpToPxf(10f)
+            setPadding(dpToPx(12), dpToPx(6), dpToPx(12), dpToPx(6))
+            background = GradientDrawable().apply {
+                cornerRadius = dpToPxf(8f)
                 color = ColorStateList(
                     arrayOf(intArrayOf(-android.R.attr.state_enabled), intArrayOf()),
-                    intArrayOf(Color.rgb(55, 28, 72), Color.rgb(122, 18, 168))
+                    intArrayOf(Color.rgb(55, 28, 72), Color.rgb(112, 16, 158))
                 )
                 setStroke(dpToPx(2), Color.rgb(0, 240, 255))
             }
-            background = RippleDrawable(ColorStateList.valueOf(0x5500F0FF), fill, null)
             setOnClickListener { handleHablarClick() }
         }
 
@@ -237,13 +304,13 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 announceBot("Revisando Drive ahora mismo para buscar nuevas rolas, Lily.", unlockInputAfter = false)
                 DriveSyncJob.start(applicationContext, force = true)
             },
-            onMusicChanged = {
+            onMusicChanged = { panel ->
                 val uri = music.currentUri
                 val name = music.currentTitle
                 if (uri != null && name != null && uri != shownTrack) {
                     shownTrack = uri
                     artworkJob?.cancel()
-                    musicPanel.clearArtwork()
+                    panel.clearArtwork()
                     artworkJob = lifecycleScope.launch {
                         val artwork = try {
                             withContext(Dispatchers.IO) { albumArtwork.load(uri, name) }
@@ -253,7 +320,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                             null
                         }
                         if (shownTrack == uri) {
-                            musicPanel.setArtwork(artwork)
+                            panel.setArtwork(artwork)
                         } else if (artwork != null && !artwork.isRecycled) {
                             artwork.recycle()
                         }
@@ -261,7 +328,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 } else if (uri == null) {
                     shownTrack = null
                     artworkJob?.cancel()
-                    musicPanel.clearArtwork()
+                    panel.clearArtwork()
                 }
             }
         ) {
@@ -334,9 +401,9 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
 
         val inputBackground = GradientDrawable().apply {
-            setColor(Color.parseColor("#EE0B0418"))
+            setColor(Color.rgb(11, 4, 24))
             setStroke(dpToPx(1), Color.rgb(0, 240, 255))
-            cornerRadius = dpToPxf(16f)
+            cornerRadius = dpToPxf(14f)
         }
 
         val inputContainer = LinearLayout(this).apply {
@@ -389,9 +456,9 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             textSize = 15f
             typeface = Typeface.MONOSPACE
             background = GradientDrawable().apply {
-                setColor(Color.rgb(122, 18, 168))
+                setColor(Color.rgb(112, 16, 158))
                 setStroke(dpToPx(1), Color.rgb(255, 42, 133))
-                cornerRadius = dpToPxf(12f)
+                cornerRadius = dpToPxf(10f)
             }
             setPadding(dpToPx(14), dpToPx(10), dpToPx(14), dpToPx(10))
             setOnClickListener { triggerSend() }
@@ -413,38 +480,44 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         rootLayout.addView(dialogueBox)
         rootLayout.addView(bottomWrapper)
 
-        dashboard.addView(musicPanel)
-        dashboard.addView(rootLayout)
+        // Assign explicit LayoutParams upfront so CarPlay Android 8-11 never measures a 0x0 or black view
+        if (isWideLayout) {
+            dashboard.addView(musicPanel, LinearLayout.LayoutParams(initialPanelW, LinearLayout.LayoutParams.MATCH_PARENT))
+            dashboard.addView(rootLayout, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+        } else {
+            dashboard.addView(rootLayout, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+            dashboard.addView(musicPanel, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        }
 
-        var previousPanelWidth = -1
+        var previousPanelWidth = if (isWideLayout) initialPanelW else 0
         dashboard.addOnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
             val width = right - left
-            val wide = width >= dpToPx(520) && width > bottom - top
-            isWideLayout = wide
+            val height = bottom - top
+            if (width <= 0 || height <= 0) return@addOnLayoutChangeListener
+            val wide = width >= dpToPx(520) && width > height
             val panelWidth = if (wide) {
                 (width * 0.36f).toInt().coerceIn(dpToPx(260), dpToPx(420))
             } else {
                 0
             }
-            if (panelWidth != previousPanelWidth) {
+            if (panelWidth != previousPanelWidth || wide != isWideLayout) {
                 previousPanelWidth = panelWidth
-                dashboard.orientation = if (wide) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
-                if (wide) {
-                    rootLayout.bringToFront()
-                    musicPanel.layoutParams = LinearLayout.LayoutParams(panelWidth, LinearLayout.LayoutParams.MATCH_PARENT)
-                    rootLayout.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
-                } else {
-                    musicPanel.bringToFront()
-                    rootLayout.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
-                    musicPanel.layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    )
+                isWideLayout = wide
+                dashboard.post {
+                    dashboard.orientation = if (wide) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+                    dashboard.removeAllViews()
+                    if (wide) {
+                        dashboard.addView(musicPanel, LinearLayout.LayoutParams(panelWidth, LinearLayout.LayoutParams.MATCH_PARENT))
+                        dashboard.addView(rootLayout, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+                    } else {
+                        dashboard.addView(rootLayout, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+                        dashboard.addView(musicPanel, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+                    }
                 }
             }
         }
 
-        // Edge-to-edge immersive: only add IME bottom inset so top system bar stays covered!
+        // Edge-to-edge immersive: only add IME bottom inset so top system bar stays covered
         ViewCompat.setOnApplyWindowInsetsListener(dashboard) { _, insets ->
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
             dashboard.setPadding(0, 0, 0, ime)
@@ -456,26 +529,30 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             insets
         }
 
-        setContentView(dashboard)
-        applyImmersiveFullscreen()
+        // Add dashboard underneath the boot overlay so Matrix pre-measures cleanly off-screen
+        screenContainer.addView(
+            dashboard,
+            0,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
 
-        if (savedInstanceState == null) receiveSharedMp3(intent)
+        if (shouldHandleSharedIntent) receiveSharedMp3(intent)
+    }
 
-        // Restore Drive diagnostic state, observe live updates, and trigger startup sync
-        DriveSyncStatus.restore(applicationContext)
-        DriveSyncJob.registerNetworkObserver(applicationContext)
-        observeDriveSync()
-        DriveSyncJob.start(applicationContext, force = true)
-
-        lifecycleScope.launch {
-            val history = viewModel.memoryRepo.getLastChatMessages(12)
-            if (history.isNotEmpty()) {
-                sentMessagesHistory.addAll(history)
-                tvLastMessages.visibility = View.VISIBLE
-                val filteredHistory = sentMessagesHistory.filter { it.startsWith("lily") }
-                tvLastMessages.text = filteredHistory.takeLast(2).joinToString("\n")
-            }
+    private fun finishBootSequence() {
+        isBootComplete = true
+        bootOverlay?.let { overlay ->
+            screenContainer.removeView(overlay)
         }
+        bootOverlay = null
+        if (isAppInForeground && ::matrixView.isInitialized) {
+            matrixView.setAnimationRunning(true)
+            musicPanel.setPanelActive(true)
+        }
+        applyImmersiveFullscreen()
     }
 
     private fun configureLockscreenAndFullscreen() {
@@ -518,7 +595,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 if (exitUnlocked) {
                     isEnabled = false
                     onBackPressedDispatcher.onBackPressed()
-                } else {
+                } else if (::musicPanel.isInitialized) {
                     showTempUnlockHint("[LOCK] SALIR: 3x HABLAR + 1x PLAY")
                 }
             }
@@ -569,6 +646,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun showTempUnlockHint(hint: String) {
+        if (!::musicPanel.isInitialized) return
         musicPanel.setUnlockHint(hint)
         uiHandler.removeCallbacks(clearHintRunnable)
         uiHandler.postDelayed(clearHintRunnable, comboTimeoutMs)
@@ -578,8 +656,6 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         stopListening()
         viewModel.music.pause()
 
-        // If Mon is currently set as the default Android Home launcher, finishing alone would relaunch Mon.
-        // Launch another installed Home launcher (or Android Home settings) so Lily actually exits cleanly.
         val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
         val currentDefault = packageManager.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
         val isMonDefaultHome = currentDefault?.activityInfo?.packageName == packageName
@@ -609,7 +685,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     private fun observeDriveSync() {
         lifecycleScope.launch {
             DriveSyncStatus.state.collect { state ->
-                musicPanel.renderSync(state)
+                if (::musicPanel.isInitialized) musicPanel.renderSync(state)
 
                 when (state.phase) {
                     DriveSyncStatus.Phase.SEARCHING -> {
@@ -661,7 +737,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun announceBot(text: String, unlockInputAfter: Boolean) {
-        if (!isAppInForeground) return
+        if (isFinishing || isDestroyed || !::dialogueBox.isInitialized) return
         if (isListening || isAiBusy) {
             dialogueBox.startDialogue(listOf(text))
             return
@@ -675,14 +751,14 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
             setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
-                    if (isListening) etUserInput.hint = "Escuchando..."
+                    if (isListening && ::etUserInput.isInitialized) etUserInput.hint = "Escuchando..."
                 }
 
                 override fun onBeginningOfSpeech() {}
                 override fun onRmsChanged(rmsdB: Float) {}
                 override fun onBufferReceived(buffer: ByteArray?) {}
                 override fun onEndOfSpeech() {
-                    if (isListening) micButton.text = "PROCESANDO..."
+                    if (isListening && ::micButton.isInitialized) micButton.text = "PROCESANDO..."
                 }
 
                 override fun onError(error: Int) {
@@ -715,10 +791,12 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        HardwareKeyboardHelper.setupHardwareKeyboard(
-            editText = etUserInput,
-            onEnterPressed = { triggerSend() }
-        )
+        if (::etUserInput.isInitialized) {
+            HardwareKeyboardHelper.setupHardwareKeyboard(
+                editText = etUserInput,
+                onEnterPressed = { triggerSend() }
+            )
+        }
         applyImmersiveFullscreen()
     }
 
@@ -765,9 +843,13 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun resetMicrophone() {
         isListening = false
-        micButton.text = "HABLAR"
-        micButton.contentDescription = "Hablar con Mon"
-        etUserInput.hint = "Escribe un mensaje..."
+        if (::micButton.isInitialized) {
+            micButton.text = "HABLAR"
+            micButton.contentDescription = "Hablar con Mon"
+        }
+        if (::etUserInput.isInitialized) {
+            etUserInput.hint = "Escribe un mensaje..."
+        }
     }
 
     // === FEMALE SPANISH TTS CONFIGURATION ===
@@ -796,7 +878,6 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 engine.setSpeechRate(1.06f)
                 MonLogger.i(TAG, "TTS voz femenina seleccionada: ${selectedFemaleVoice.name}")
             } else {
-                // Fallback: raise pitch slightly so even default stereo voice sounds feminine
                 engine.setPitch(1.26f)
                 engine.setSpeechRate(1.06f)
                 MonLogger.i(TAG, "TTS usando voz por defecto con tono femenino (pitch 1.26)")
@@ -810,7 +891,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                     if (utteranceId == UTTERANCE_CHAT) {
                         runOnUiThread {
                             isAiBusy = false
-                            if (isAppInForeground) setInputState(true) else dialogueBox.stopModemSoundLoop()
+                            if (isAppInForeground) setInputState(true) else if (::dialogueBox.isInitialized) dialogueBox.stopModemSoundLoop()
                         }
                     }
                 }
@@ -820,7 +901,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                     if (utteranceId == UTTERANCE_CHAT) {
                         runOnUiThread {
                             isAiBusy = false
-                            if (isAppInForeground) setInputState(true) else dialogueBox.stopModemSoundLoop()
+                            if (isAppInForeground) setInputState(true) else if (::dialogueBox.isInitialized) dialogueBox.stopModemSoundLoop()
                         }
                     }
                 }
@@ -829,7 +910,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             pendingStartupSpeech?.let { queued ->
                 pendingStartupSpeech = null
                 runOnUiThread {
-                    if (isAppInForeground) speakGirlVoice(queued, releaseInputOnDone = false)
+                    if (!isFinishing && !isDestroyed) speakGirlVoice(queued, releaseInputOnDone = false)
                 }
             }
         } else {
@@ -876,8 +957,8 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun speakGirlVoice(text: String, releaseInputOnDone: Boolean) {
-        dialogueBox.stopModemSoundLoop()
-        if (!ttsSwitch.isChecked) {
+        if (::dialogueBox.isInitialized) dialogueBox.stopModemSoundLoop()
+        if (!::ttsSwitch.isInitialized || !ttsSwitch.isChecked) {
             if (releaseInputOnDone) {
                 runOnUiThread {
                     isAiBusy = false
@@ -914,24 +995,27 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         exitUnlocked = false
         allowTemporaryExternalIntent = false
         applyImmersiveFullscreen()
-        matrixView.setAnimationRunning(true)
-        musicPanel.setPanelActive(true)
-        HardwareKeyboardHelper.setupHardwareKeyboard(
-            editText = etUserInput,
-            onEnterPressed = { triggerSend() }
-        )
+        if (isBootComplete && ::matrixView.isInitialized) {
+            matrixView.setAnimationRunning(true)
+            musicPanel.setPanelActive(true)
+        }
+        if (::etUserInput.isInitialized) {
+            HardwareKeyboardHelper.setupHardwareKeyboard(
+                editText = etUserInput,
+                onEnterPressed = { triggerSend() }
+            )
+        }
     }
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        // Kiosk lock: do NOT enter PiP or yield voluntarily while exit is locked!
         if (!exitUnlocked && !allowTemporaryExternalIntent) {
             MonLogger.i(TAG, "Salida bloqueada por modo kiosko (usa 3x Hablar + 1x Play).")
         }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (isAiBusy) return super.dispatchKeyEvent(event)
+        if (isAiBusy || !::etUserInput.isInitialized) return super.dispatchKeyEvent(event)
 
         if (event.action == KeyEvent.ACTION_DOWN) {
             val keyCode = event.keyCode
@@ -964,8 +1048,8 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         super.onStop()
         isAppInForeground = false
         stopListening()
-        matrixView.setAnimationRunning(false)
-        musicPanel.setPanelActive(false)
+        if (::matrixView.isInitialized) matrixView.setAnimationRunning(false)
+        if (::musicPanel.isInitialized) musicPanel.setPanelActive(false)
         viewModel.music.pause()
     }
 
@@ -978,15 +1062,15 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         DriveSyncJob.unregisterNetworkObserver(applicationContext)
         viewModel.music.onChange = null
         runCatching { speechRecognizer?.destroy() }
-        dialogueBox.stopModemSoundLoop()
+        if (::dialogueBox.isInitialized) dialogueBox.stopModemSoundLoop()
         tts?.stop()
         tts?.shutdown()
     }
 
     private fun setInputState(enabled: Boolean) {
+        if (!::etUserInput.isInitialized) return
         runOnUiThread {
             etUserInput.isEnabled = enabled
-            // Keep micButton clickable even while busy so Lily can NEVER be locked out of the 3x Hablar exit combo!
             micButton.isEnabled = true
             micButton.text = if (enabled) "HABLAR" else "ESPERA…"
             micButton.contentDescription = if (enabled) "Hablar con Mon" else "Mon está procesando"
@@ -1007,6 +1091,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (sentMessagesHistory.size > 12) {
             sentMessagesHistory.removeAt(0)
         }
+        if (!::tvLastMessages.isInitialized) return
         runOnUiThread {
             tvLastMessages.visibility = View.VISIBLE
             val filteredHistory = sentMessagesHistory.filter { it.startsWith("lily") }
@@ -1182,6 +1267,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun hideKeyboard() {
+        if (!::etUserInput.isInitialized) return
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
         imm.hideSoftInputFromWindow(etUserInput.windowToken, 0)
     }

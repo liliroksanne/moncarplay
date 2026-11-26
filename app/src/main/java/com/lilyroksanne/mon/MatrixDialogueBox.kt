@@ -271,8 +271,8 @@ class MatrixDialogueBox @JvmOverloads constructor(
                 }
             }
 
-            // Reproduce el beep de tecleo omitiendo espacios en blanco
-            if (currentCharIndex > 0 && !currentLine[currentCharIndex - 1].isWhitespace()) {
+            // Reproduce el beep de tecleo cada 2 caracteres para no saturar el HAL de audio del CarPlay
+            if (currentCharIndex > 0 && currentCharIndex % 2 == 1 && !currentLine[currentCharIndex - 1].isWhitespace()) {
                 playSynthBeep()
             }
 
