@@ -144,11 +144,10 @@ internal object RoadChat {
     fun startupLine(): String = startupLines.random()
 
     private val startupLines = listOf(
-        "Hola, Lily. Aquí Alice, lista para salir.",
-        "Buenos rumbos, Lily. Ya estoy en el tablero.",
-        "Qué gusto verte. Tú manejas, yo pongo la música.",
-        "Alice lista. Que suene la primera rola.",
-        "Volviste, Lily. Tengo tu biblioteca a la mano."
+        "Hola, Lily. Te acompaña Alice.",
+        "Qué gusto saludarte, Lily. Aquí Alice.",
+        "Bienvenida, Lily. Soy Alice. Vamos a ponerle música al camino.",
+        "Aquí Alice, Lily. Qué bueno que andas por acá."
     )
 
     private val idleLines = listOf(

@@ -149,6 +149,8 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var factJob: Job? = null
     private var greetingJob: Job? = null
     private var greetedThisSession = false
+    private var lastRadioTrack: android.net.Uri? = null
+    private var lastTrackIntroAt: Long? = null
     private var lastSpokenAt = 0L
     private val automaticallyAnnounced = android.util.LruCache<android.net.Uri, Boolean>(32)
     private lateinit var messageBar: LinearLayout
@@ -351,6 +353,9 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             onMusicChanged = { panel ->
                 val uri = music.currentUri
                 val name = music.currentTitle
+                if (uri != null && name != null && music.isActive && music.durationMs > 0) {
+                    maybeIntroduceTrack(uri, name)
+                }
                 if (uri != null && name != null && uri != shownTrack) {
                     shownTrack = uri
                     artworkJob?.cancel()
@@ -876,16 +881,52 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             if (!ttsSwitch.isChecked) return@launch
             val greeting = RoadChat.startupLine()
             val online = hasOnlineConnection(this@Skull)
-            val weather = if (online && bulletin.city != null) fetchBulletin { weather(null) } else null
+            val weather = if (online && bulletin.city != null) fetchBulletin { radioWeather() } else null
             repeat(6) {
                 if (canAnnounceBulletin()) {
                     greetedThisSession = true
-                    announceBot(if (weather == null) greeting else "$greeting $weather", unlockInputAfter = false)
+                    val music = viewModel.music
+                    val intro = music.currentTitle?.takeIf { music.isActive }?.let { title ->
+                        lastRadioTrack = music.currentUri
+                        lastTrackIntroAt = SystemClock.elapsedRealtime()
+                        "En la música, $title."
+                    }
+                    sayRadio(listOfNotNull(greeting, radioTime(), weather, intro).joinToString(" "))
                     return@launch
                 }
                 delay(3_000)
             }
         }
+    }
+
+    private fun radioTime(): String {
+        val localTime = java.time.LocalTime.now()
+        val spokenHour = (localTime.hour % 12).takeUnless { it == 0 } ?: 12
+        val minute = if (localTime.minute == 0) "en punto" else "y " + localTime.minute
+        val period = when (localTime.hour) {
+            in 0..11 -> "de la mañana"
+            in 12..18 -> "de la tarde"
+            else -> "de la noche"
+        }
+        val prefix = if (spokenHour == 1) "Es la una" else "Son las $spokenHour"
+        return "$prefix $minute $period."
+    }
+
+    private fun maybeIntroduceTrack(track: android.net.Uri, title: String) {
+        if (!greetedThisSession || !canAnnounceBulletin() || track == lastRadioTrack) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastSpokenAt < 90_000L) return
+        val previousIntro = lastTrackIntroAt
+        if (previousIntro != null && now - previousIntro < 12 * 60_000L) return
+        if (viewModel.music.currentPositionMs > 5_000) return
+        lastRadioTrack = track
+        lastTrackIntroAt = now
+        sayRadio(listOf("Ahora suena $title.", "Vamos con $title.", "Seguimos con $title.").random())
+    }
+
+    private fun sayRadio(text: String) {
+        MonLogger.d("AliceRadio", text)
+        announceBot(text, unlockInputAfter = false)
     }
 
     private fun startTrackFacts() {
@@ -984,10 +1025,12 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 val choice = kotlin.random.Random.nextInt(3)
                 val brief = when {
                     online && choice == 0 -> fetchBulletin { headlines() }
-                    online && choice == 1 && bulletin.city != null -> fetchBulletin { weather(null) }
+                    online && choice == 1 && bulletin.city != null -> fetchBulletin { radioWeather() }
                     else -> null
                 }
-                if (canAnnounceBulletin()) announceBot(brief ?: RoadChat.idleLine(), unlockInputAfter = false)
+                if (brief != null && canAnnounceBulletin() && SystemClock.elapsedRealtime() - lastSpokenAt >= 90_000) {
+                    sayRadio(if (choice == 1) radioTime() + " " + brief else brief)
+                }
             }
         }
     }
@@ -995,7 +1038,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     private fun canAnnounceBulletin(): Boolean =
         isAppInForeground && !isListening && !isAiBusy && activeUtteranceId == null && ttsSwitch.isChecked
 
-    private suspend fun fetchBulletin(query: RoadBulletin.() -> String): String? =
+    private suspend fun fetchBulletin(query: RoadBulletin.() -> String?): String? =
         try {
             withContext(Dispatchers.IO) { bulletin.query() }
         } catch (cancelled: CancellationException) {

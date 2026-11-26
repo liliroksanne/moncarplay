@@ -21,16 +21,21 @@ internal fun hasOnlineConnection(context: Context): Boolean {
 internal class RoadBulletin(private val state: MonStateStore) {
     val city: String? get() = state.get("weatherCity")
 
-    fun weather(query: String?): String {
-        val name = query ?: city ?: return "Dime «clima en» y el nombre de tu ciudad."
+    fun radioWeather(): String? = weatherReport(null, brief = true)
+
+    fun weather(query: String?): String =
+        weatherReport(query, brief = false) ?: "No encontré esa ciudad. Prueba con el municipio más cercano."
+
+    private fun weatherReport(query: String?, brief: Boolean): String? {
+        val name = query ?: city ?: return if (brief) null else "Dime «clima en» y el nombre de tu ciudad."
         val geocoding = Uri.parse("https://geocoding-api.open-meteo.com/v1/search").buildUpon()
             .appendQueryParameter("name", name.take(120))
             .appendQueryParameter("count", "5")
             .appendQueryParameter("language", "es").build()
         val places = JSONObject(fetch(geocoding.toString())).optJSONArray("results")
-            ?: return "No encontré esa ciudad. Prueba con el municipio más cercano."
+            ?: return null
         val place = (0 until places.length()).mapNotNull { places.optJSONObject(it) }
-            .firstOrNull() ?: return "No encontré esa ciudad."
+            .firstOrNull() ?: return null
         val forecast = Uri.parse("https://api.open-meteo.com/v1/forecast").buildUpon()
             .appendQueryParameter("latitude", place.getDouble("latitude").toString())
             .appendQueryParameter("longitude", place.getDouble("longitude").toString())
@@ -53,6 +58,10 @@ internal class RoadBulletin(private val state: MonStateStore) {
         val location = listOf(place.getString("name"), place.optString("country"))
             .filter { it.isNotBlank() }.joinToString(", ")
         val detail = if (condition.isBlank()) "" else ", con $condition"
+        if (brief) {
+            val localName = place.getString("name")
+            return "En $localName estamos a $temperature grados$detail."
+        }
         return "En $location hay $temperature grados$detail, según Open-Meteo."
     }
 
