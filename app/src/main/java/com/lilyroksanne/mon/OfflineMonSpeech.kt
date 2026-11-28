@@ -18,30 +18,34 @@ import java.util.zip.ZipInputStream
 
 /**
  * Optimized offline Spanish speech recognizer powered by Vosk:
- * - Caches the unpacked Vosk Model in RAM across calls (cuts startup from ~5s down to <80ms).
+ * - Reuses the model across calls when the device has room to keep it in memory.
  * - Streams 50ms audio frames and monitors partial results for an end-of-speech grace period,
  *   so short car commands ("pon música", "siguiente rola") respond almost immediately.
  */
 internal class OfflineMonSpeech(private val context: Context) {
 
     suspend fun warmUp() {
-        modelLock.withLock {
-            if (cachedModel != null) return
-            val dir = unpack(context.applicationContext)
-            currentCoroutineContext().ensureActive()
-            cachedModel = Model(dir.path)
-        }
+        getOrLoadModel()
     }
 
     @SuppressLint("MissingPermission")
     suspend fun listen(
         onReady: () -> Unit,
-        onPartial: (String) -> Unit = {}
+        onPartial: (String) -> Unit = {},
+        retainModel: Boolean = true
     ): String = microphone.withLock {
-        val model = getOrLoadModel()
-        currentCoroutineContext().ensureActive()
+        if (retainModel) {
+            capture(getOrLoadModel(), onReady, onPartial)
+        } else {
+            val model = modelLock.withLock { loadModel() }
+            model.use { capture(it, onReady, onPartial) }
+        }
+    }
 
-        Recognizer(model, SAMPLE_RATE.toFloat()).use { recognizer ->
+    @SuppressLint("MissingPermission")
+    private suspend fun capture(model: Model, onReady: () -> Unit, onPartial: (String) -> Unit): String {
+        currentCoroutineContext().ensureActive()
+        return Recognizer(model, SAMPLE_RATE.toFloat()).use { recognizer ->
             val encoding = AudioFormat.ENCODING_PCM_16BIT
             val channels = AudioFormat.CHANNEL_IN_MONO
             val minimum = AudioRecord.getMinBufferSize(SAMPLE_RATE, channels, encoding)
@@ -94,7 +98,7 @@ internal class OfflineMonSpeech(private val context: Context) {
 
                     if (lastSpeechChangeMs > 0 && (now - lastSpeechChangeMs) >= 1_650L) {
                         val finalized = extractField(recognizer.finalResult, "text")
-                        return@withLock (segments + finalized.ifBlank { lastPartial }).filter(String::isNotBlank).joinToString(" ")
+                        return (segments + finalized.ifBlank { lastPartial }).filter(String::isNotBlank).joinToString(" ")
                     }
 
                     // No speech detected at all within 5s -> stop waiting
@@ -113,9 +117,13 @@ internal class OfflineMonSpeech(private val context: Context) {
 
     private suspend fun getOrLoadModel(): Model = modelLock.withLock {
         cachedModel?.let { return@withLock it }
+        loadModel().also { cachedModel = it }
+    }
+
+    private suspend fun loadModel(): Model {
         val dir = unpack(context.applicationContext)
         currentCoroutineContext().ensureActive()
-        Model(dir.path).also { cachedModel = it }
+        return Model(dir.path)
     }
 
     private suspend fun unpack(appContext: Context): File {
@@ -164,14 +172,21 @@ internal class OfflineMonSpeech(private val context: Context) {
         private const val MODEL_ASSET = "vosk-es-0.42.zip"
         private val microphone = Mutex()
         private val modelLock = Mutex()
-        @Volatile
         private var cachedModel: Model? = null
 
         fun releaseCachedModel() {
-            val model = cachedModel
-            cachedModel = null
-            if (model != null) {
-                runCatching { model.close() }
+            if (!microphone.tryLock()) return
+            try {
+                if (!modelLock.tryLock()) return
+                try {
+                    val model = cachedModel
+                    cachedModel = null
+                    runCatching { model?.close() }
+                } finally {
+                    modelLock.unlock()
+                }
+            } finally {
+                microphone.unlock()
             }
         }
     }

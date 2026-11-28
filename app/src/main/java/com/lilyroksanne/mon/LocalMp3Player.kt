@@ -288,7 +288,14 @@ internal class LocalMp3Player(
         state.storePlayback(uri.toString(), position, playWhenReady)
     }
 
-    fun pauseForBackground() {
+    fun pauseForBackground(releaseDecoder: Boolean = false) {
+        if (releaseDecoder && player != null) {
+            checkpointPlayback()
+            restored = false
+            releasePlayer()
+            notifyChanged()
+            return
+        }
         if (playWhenReady) {
             checkpointPlayback()
             restored = false

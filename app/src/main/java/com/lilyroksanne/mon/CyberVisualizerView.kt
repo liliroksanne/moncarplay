@@ -40,14 +40,15 @@ internal class CyberVisualizerView(context: Context) : View(context) {
 
     private var visualizer: Visualizer? = null
     private var attachedSessionId: Int = 0
+    private var audioSessionId = 0
     private var hasRealFft = false
     private var isPlaying = false
-    private var isVisibleActive = true
+    private var isVisibleActive = false
     private var isLoopScheduled = false
     private var phase = 0f
 
     private val handler = Handler(Looper.getMainLooper())
-    private val frameDelayMs = 100L // ~10 FPS: smooth austere animation with minimal CPU/GPU load
+    var frameDelayMs = 100L
 
     private val tickRunnable = object : Runnable {
         override fun run() {
@@ -94,10 +95,11 @@ internal class CyberVisualizerView(context: Context) : View(context) {
     }
 
     fun updateAudioState(playing: Boolean, audioSessionId: Int) {
-        val stateChanged = isPlaying != playing || attachedSessionId != audioSessionId
+        val stateChanged = isPlaying != playing || this.audioSessionId != audioSessionId
         isPlaying = playing
+        this.audioSessionId = audioSessionId
 
-        if (playing && audioSessionId > 0) {
+        if (isVisibleActive && playing && audioSessionId > 0) {
             if (attachedSessionId != audioSessionId || visualizer == null) {
                 attachVisualizer(audioSessionId)
             } else {
@@ -141,7 +143,7 @@ internal class CyberVisualizerView(context: Context) : View(context) {
                             processFftFast(fft)
                         }
                     },
-                    (Visualizer.getMaxCaptureRate() / 3).coerceAtLeast(6000),
+                    minOf(Visualizer.getMaxCaptureRate(), (1_000_000L / frameDelayMs).toInt()),
                     false,
                     true
                 )
@@ -180,9 +182,9 @@ internal class CyberVisualizerView(context: Context) : View(context) {
         if (!active) {
             isLoopScheduled = false
             handler.removeCallbacks(tickRunnable)
-            runCatching { visualizer?.enabled = false }
+            releaseVisualizer()
         } else if (isPlaying) {
-            runCatching { visualizer?.enabled = true }
+            if (audioSessionId > 0 && visualizer == null) attachVisualizer(audioSessionId)
             if (!isLoopScheduled) {
                 isLoopScheduled = true
                 handler.post(tickRunnable)

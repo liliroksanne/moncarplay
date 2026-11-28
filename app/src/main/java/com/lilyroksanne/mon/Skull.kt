@@ -1,6 +1,7 @@
 package com.lilyroksanne.mon
 
 import android.Manifest
+import android.app.ActivityManager
 import android.app.KeyguardManager
 import android.content.ComponentName
 import android.content.Context
@@ -143,6 +144,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private var aiJob: Job? = null
     private var artworkJob: Job? = null
+    private var artworkTrack: android.net.Uri? = null
     private var bulletinJob: Job? = null
     private var factJob: Job? = null
     private var greetingJob: Job? = null
@@ -152,7 +154,15 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var lastSpokenAt = 0L
     private val automaticallyAnnounced = android.util.LruCache<android.net.Uri, Boolean>(32)
     private lateinit var messageBar: LinearLayout
-    private val albumArtwork by lazy { AlbumArtwork(applicationContext) }
+    private val limitedMemory by lazy {
+        val manager = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        val memory = ActivityManager.MemoryInfo()
+        manager.getMemoryInfo(memory)
+        manager.isLowRamDevice || memory.totalMem in 1L..(2L * 1024 * 1024 * 1024)
+    }
+    private val albumArtwork by lazy {
+        AlbumArtwork(applicationContext, maxEdge = if (limitedMemory) 256 else 480)
+    }
     private val factsByTrack = object : android.util.LruCache<android.net.Uri, List<String>>(16) {}
     private val lastFactIndex = object : android.util.LruCache<android.net.Uri, Int>(16) {}
     private val bulletin by lazy { RoadBulletin(viewModel.state) }
@@ -263,8 +273,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
 
             finishBootSequence()
             DriveSyncJob.start(applicationContext, force = true)
-            // Pre-unpack & warm up the offline Vosk speech model quietly in background so tapping HABLAR is instant!
-            preWarmOfflineSpeech()
+            if (!limitedMemory) preWarmOfflineSpeech()
         }
     }
 
@@ -299,7 +308,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
-            frameIntervalMillis = 105L // Austere smooth Matrix animation for CarPlay
+            frameIntervalMillis = if (limitedMemory) 165L else 105L
             minWaitSeconds = 0.5f
             maxWaitSeconds = 0.95f
             setImageFrames(
@@ -333,13 +342,13 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
         styleMicButton(MicVisualState.IDLE)
 
-        var shownTrack: android.net.Uri? = null
         val music = viewModel.music
 
         musicPanel = Mp3Panel(
             context = this,
             music = music,
             microphone = micButton,
+            limitedMemory = limitedMemory,
             onPlayButtonTap = ::handlePlayClickForUnlock,
             onFactTap = {
                 if (!isAiBusy && isBootComplete) respondToInput("dame un dato de la rola")
@@ -354,31 +363,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 if (uri != null && name != null && music.isActive && music.durationMs > 0) {
                     maybeIntroduceTrack(uri, name)
                 }
-                if (uri != null && name != null && uri != shownTrack) {
-                    shownTrack = uri
-                    artworkJob?.cancel()
-                    panel.clearArtwork()
-                    artworkJob = lifecycleScope.launch {
-                        val artwork = try {
-                            withContext(Dispatchers.IO) { albumArtwork.load(uri, name, music.currentGenre == "Sin género") }
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (_: Exception) {
-                            null
-                        }
-                        if (shownTrack == uri) {
-                            panel.setArtwork(artwork?.cover)
-                            artwork?.genre?.let { music.applyFoundGenre(uri, it) }
-                            if (artwork?.cover == null && !hasOnlineConnection(this@Skull)) shownTrack = null
-                        } else {
-                            artwork?.cover?.recycle()
-                        }
-                    }
-                } else if (uri == null) {
-                    shownTrack = null
-                    artworkJob?.cancel()
-                    panel.clearArtwork()
-                }
+                refreshArtwork(panel)
             }
         ) {
             allowTemporaryExternalIntent = true
@@ -675,6 +660,46 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
 
+    private fun refreshArtwork(panel: Mp3Panel) {
+        if (!isAppInForeground) return
+        val music = viewModel.music
+        val uri = music.currentUri
+        val title = music.currentTitle
+        if (uri == null || title == null) {
+            clearTrackArtwork()
+            return
+        }
+        if (uri == artworkTrack) return
+
+        artworkTrack = uri
+        artworkJob?.cancel()
+        panel.clearArtwork()
+        val needsGenre = music.currentGenre == "Sin género"
+        artworkJob = lifecycleScope.launch {
+            val artwork = try {
+                withContext(Dispatchers.IO) { albumArtwork.load(uri, title, needsGenre) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+            if (artworkTrack == uri && isAppInForeground) {
+                panel.setArtwork(artwork?.cover)
+                artwork?.genre?.let { music.applyFoundGenre(uri, it) }
+                if (artwork?.cover == null && !hasOnlineConnection(this@Skull)) artworkTrack = null
+            } else {
+                artwork?.cover?.recycle()
+            }
+        }
+    }
+
+    private fun clearTrackArtwork() {
+        artworkJob?.cancel()
+        artworkJob = null
+        artworkTrack = null
+        if (::musicPanel.isInitialized) musicPanel.clearArtwork()
+    }
+
     private fun finishBootSequence() {
         isBootComplete = true
         bootOverlay?.let { overlay ->
@@ -685,6 +710,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             viewModel.music.resumeSavedPlayback()
             matrixView.setAnimationRunning(true)
             musicPanel.setPanelActive(true)
+            refreshArtwork(musicPanel)
         }
         startBulletins()
         startTrackFacts()
@@ -1058,8 +1084,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun initializeSpeechRecognizer() {
-        runCatching { speechRecognizer?.destroy() }
-        speechRecognizer = null
+        releaseSpeechRecognizer()
         val online = hasOnlineConnection(this)
         val standard = if (online && SpeechRecognizer.isRecognitionAvailable(this)) {
             runCatching { SpeechRecognizer.createSpeechRecognizer(this) }.getOrNull()
@@ -1091,8 +1116,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                         error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT &&
                         error != SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS
                     ) {
-                        runCatching { speechRecognizer?.destroy() }
-                        speechRecognizer = null
+                        releaseSpeechRecognizer()
                         startOfflineVoice()
                         return
                     }
@@ -1191,8 +1215,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             recognizer.startListening(intent)
         } catch (error: Exception) {
             MonLogger.e(TAG, "Error del reconocedor de Android, usando el motor local", error)
-            runCatching { speechRecognizer?.destroy() }
-            speechRecognizer = null
+            releaseSpeechRecognizer()
             startOfflineVoice()
         }
     }
@@ -1205,6 +1228,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             try {
                 val text = withContext(Dispatchers.IO) {
                     OfflineMonSpeech(applicationContext).listen(
+                        retainModel = !limitedMemory,
                         onReady = {
                             runOnUiThread {
                                 if (isListening) onMicReadyForUser()
@@ -1251,13 +1275,18 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     private fun stopListening() {
         offlineSpeechJob?.cancel()
         offlineSpeechJob = null
-        if (!isListening) return
-        resetMicrophone()
-        runCatching { speechRecognizer?.cancel() }
+        if (isListening) resetMicrophone() else releaseSpeechRecognizer()
+    }
+
+    private fun releaseSpeechRecognizer() {
+        val recognizer = speechRecognizer
+        speechRecognizer = null
+        runCatching { recognizer?.destroy() }
     }
 
     private fun resetMicrophone() {
         isListening = false
+        releaseSpeechRecognizer()
         viewModel.music.setMicDucking(false)
         styleMicButton(if (isAiBusy) MicVisualState.BUSY else MicVisualState.IDLE)
         if (::etUserInput.isInitialized) {
@@ -1510,6 +1539,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             viewModel.music.resumeSavedPlayback()
             matrixView.setAnimationRunning(true)
             musicPanel.setPanelActive(true)
+            refreshArtwork(musicPanel)
         }
         if (::etUserInput.isInitialized) {
             HardwareKeyboardHelper.setupHardwareKeyboard(
@@ -1553,7 +1583,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (level >= TRIM_MEMORY_RUNNING_LOW && ::musicPanel.isInitialized) {
-            musicPanel.clearArtwork()
+            clearTrackArtwork()
         }
         if (level >= TRIM_MEMORY_RUNNING_CRITICAL && !isListening) {
             OfflineMonSpeech.releaseCachedModel()
@@ -1572,7 +1602,10 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         stopListening()
         if (::matrixView.isInitialized) matrixView.setAnimationRunning(false)
         if (::musicPanel.isInitialized) musicPanel.setPanelActive(false)
-        if (::musicPanel.isInitialized) viewModel.music.pauseForBackground()
+        if (::musicPanel.isInitialized) {
+            viewModel.music.pauseForBackground(releaseDecoder = limitedMemory)
+            if (limitedMemory) clearTrackArtwork()
+        }
     }
 
     override fun onDestroy() {
@@ -1580,12 +1613,12 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         isAppInForeground = false
         uiHandler.removeCallbacksAndMessages(null)
         aiJob?.cancel()
-        artworkJob?.cancel()
+        clearTrackArtwork()
         offlineWarmupJob?.cancel()
         OfflineMonSpeech.releaseCachedModel()
         DriveSyncJob.unregisterNetworkObserver(applicationContext)
         if (::musicPanel.isInitialized) viewModel.music.onChange = null
-        runCatching { speechRecognizer?.destroy() }
+        releaseSpeechRecognizer()
         if (::dialogueBox.isInitialized) dialogueBox.stopModemSoundLoop()
         finishUtterance(activeUtteranceId)
         tts?.stop()

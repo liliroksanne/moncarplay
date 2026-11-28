@@ -11,8 +11,10 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
+import android.widget.BaseAdapter
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ListView
 import android.widget.ScrollView
 import android.widget.TextView
 
@@ -58,90 +60,31 @@ internal object CyberDialogs {
         val root = createShell(context, title, accent, dp)
 
         var selectedIndex = initialSelected
-        val itemContainers = ArrayList<LinearLayout>(options.size)
-        val itemBadges = ArrayList<TextView>(options.size)
+        val optionAdapter = object : BaseAdapter() {
+            override fun getCount() = options.size
+            override fun getItem(position: Int) = options[position]
+            override fun getItemId(position: Int) = position.toLong()
 
-        fun styleItem(idx: Int) {
-            val isSel = idx == selectedIndex
-            val box = itemContainers[idx]
-            val badge = itemBadges[idx]
-            box.background = GradientDrawable().apply {
-                cornerRadius = dp(6).toFloat()
-                setColor(if (isSel) bgItemSelected else bgItem)
-                setStroke(dp(if (isSel) 2 else 1), if (isSel) neonMagenta else Color.argb(120, 0, 240, 255))
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val row = convertView as? ChoiceRow ?: ChoiceRow(context, dp)
+                row.bind(getItem(position), position == selectedIndex)
+                return row
             }
-            badge.text = if (isSel) "▶" else "·"
-            badge.setTextColor(if (isSel) neonMagenta else neonCyan)
         }
-
-        val listLayout = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-
-        options.forEachIndexed { index, opt ->
-            val badge = TextView(context).apply {
-                textSize = 15f
-                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-                gravity = Gravity.CENTER
-                minWidth = dp(20)
-            }
-            val textCol = LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                addView(TextView(context).apply {
-                    text = opt.title
-                    textSize = 14f
-                    typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-                    setTextColor(textPrimary)
-                    maxLines = 2
-                    ellipsize = TextUtils.TruncateAt.END
-                })
-                if (!opt.subtitle.isNullOrBlank()) {
-                    addView(TextView(context).apply {
-                        text = opt.subtitle
-                        textSize = 11f
-                        typeface = Typeface.MONOSPACE
-                        setTextColor(textSub)
-                        maxLines = 1
-                        ellipsize = TextUtils.TruncateAt.END
-                    })
-                }
-            }
-            val row = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(12), dp(10), dp(12), dp(10))
-                isClickable = true
-                isFocusable = true
-                addView(badge, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                    marginEnd = dp(8)
-                })
-                addView(textCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-                setOnClickListener {
-                    val prev = selectedIndex
-                    selectedIndex = index
-                    if (prev in itemContainers.indices) styleItem(prev)
-                    styleItem(index)
-                    onSelectionChanged(index)
-                    onItemInstantClick?.invoke(index, dialog)
-                }
-            }
-            itemContainers.add(row)
-            itemBadges.add(badge)
-            styleItem(index)
-            listLayout.addView(
-                row,
-                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                    bottomMargin = dp(6)
-                }
-            )
-        }
-
         val maxListHeight = (context.resources.displayMetrics.heightPixels * 0.56f).toInt().coerceAtLeast(dp(180))
-        val scroll = ScrollView(context).apply {
-            isVerticalScrollBarEnabled = true
-            addView(listLayout)
+        val list = ListView(context).apply {
+            adapter = optionAdapter
+            divider = ColorDrawable(Color.TRANSPARENT)
+            dividerHeight = dp(6)
+            setOnItemClickListener { _, _, position, _ ->
+                selectedIndex = position
+                optionAdapter.notifyDataSetChanged()
+                onSelectionChanged(position)
+                onItemInstantClick?.invoke(position, dialog)
+            }
+            if (initialSelected in options.indices) setSelection(initialSelected)
         }
-        root.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+        root.addView(list, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply {
             topMargin = dp(8)
             bottomMargin = dp(10)
         })
@@ -151,6 +94,63 @@ internal object CyberDialogs {
         dialog.setOnDismissListener { onDismiss() }
         showSized(dialog, context, maxHeight = maxListHeight + dp(140))
         return dialog
+    }
+
+    private class ChoiceRow(context: Context, dp: (Int) -> Int) : LinearLayout(context) {
+        private val normalBackground = GradientDrawable().apply {
+            cornerRadius = dp(6).toFloat()
+            setColor(bgItem)
+            setStroke(dp(1), Color.argb(120, 0, 240, 255))
+        }
+        private val selectedBackground = GradientDrawable().apply {
+            cornerRadius = dp(6).toFloat()
+            setColor(bgItemSelected)
+            setStroke(dp(2), neonMagenta)
+        }
+        private val badge = TextView(context).apply {
+            textSize = 15f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            minWidth = dp(20)
+        }
+        private val titleView = TextView(context).apply {
+            textSize = 14f
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(textPrimary)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        private val subtitleView = TextView(context).apply {
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setTextColor(textSub)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+
+        init {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            addView(badge, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(8)
+            })
+            val textColumn = LinearLayout(context).apply {
+                orientation = VERTICAL
+                addView(titleView)
+                addView(subtitleView)
+            }
+            addView(textColumn, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        }
+
+        fun bind(option: Option, selected: Boolean) {
+            background = if (selected) selectedBackground else normalBackground
+            badge.text = if (selected) "▶" else "·"
+            badge.setTextColor(if (selected) neonMagenta else neonCyan)
+            titleView.text = option.title
+            subtitleView.text = option.subtitle
+            subtitleView.visibility = if (option.subtitle.isNullOrBlank()) GONE else VISIBLE
+        }
     }
 
     fun showMessageDialog(

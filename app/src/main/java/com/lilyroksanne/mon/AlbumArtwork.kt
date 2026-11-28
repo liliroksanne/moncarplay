@@ -19,7 +19,7 @@ import java.text.Normalizer
 import java.util.Locale
 import javax.net.ssl.HttpsURLConnection
 
-internal class AlbumArtwork(private val context: Context) {
+internal class AlbumArtwork(private val context: Context, private val maxEdge: Int) {
     private data class Metadata(val title: String, val artist: String, val album: String, val picture: ByteArray?)
     data class Result(val cover: Bitmap?, val genre: String?)
     private data class Release(val id: String, val group: String, val score: Int)
@@ -35,7 +35,7 @@ internal class AlbumArtwork(private val context: Context) {
         var genre = genres.getString(key, null)
         if (cachedCover != null && (!needsGenre || genre != null)) return Result(cachedCover, genre)
 
-        val tags = readMetadata(track, fallbackTitle)
+        val tags = readMetadata(track, fallbackTitle, includePicture = cachedCover == null)
         val embedded = cachedCover ?: tags.picture?.let(::decode)
         val metadata = if ((embedded == null || (needsGenre && genre == null)) && hasOnlineConnection(context)) {
             try {
@@ -66,7 +66,7 @@ internal class AlbumArtwork(private val context: Context) {
         return Result(bitmap, genre)
     }
 
-    private fun readMetadata(track: Uri, fallback: String): Metadata {
+    private fun readMetadata(track: Uri, fallback: String, includePicture: Boolean = false): Metadata {
         val parts = cleanTrackLabel(fallback).split(Regex("""\s+[-–—]\s+"""), limit = 2)
         val guessedTitle = parts.last()
         val guessedArtist = if (parts.size == 2) parts.first() else ""
@@ -80,7 +80,7 @@ internal class AlbumArtwork(private val context: Context) {
                     retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
                         ?.takeIf { it.isNotBlank() } ?: guessedArtist,
                     retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM).orEmpty(),
-                    retriever.embeddedPicture
+                    if (includePicture) retriever.embeddedPicture else null
                 )
             } finally {
                 retriever.release()
@@ -403,7 +403,7 @@ internal class AlbumArtwork(private val context: Context) {
 
     private fun calculateSampleSize(edge: Int): Int {
         var sample = 1
-        while (edge / sample > MAX_EDGE) {
+        while (edge / sample > maxEdge) {
             sample *= 2
         }
         return sample
@@ -437,7 +437,6 @@ internal class AlbumArtwork(private val context: Context) {
             """\b(la|las|el|los|una|unos|del|desde|para|por|fue|como|cancion|sencillo|grupo|banda|disco)\b"""
         )
 
-        const val MAX_EDGE = 480
         val rateLimit = Mutex()
         var previousRequest = -1_100L
         val RELEASE_ID = Regex("[a-fA-F0-9-]{36}")
