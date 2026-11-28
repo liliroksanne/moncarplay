@@ -12,8 +12,6 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioAttributes
-import android.media.AudioManager
-import android.media.ToneGenerator
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -157,10 +155,6 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     private val albumArtwork by lazy { AlbumArtwork(applicationContext) }
     private val factsByTrack = object : android.util.LruCache<android.net.Uri, List<String>>(16) {}
     private val lastFactIndex = object : android.util.LruCache<android.net.Uri, Int>(16) {}
-    private val factCommand = Regex(
-        """^(?:(?:alice|mon)[, ]+)?(?:(?:dame|dime|cu[eé]ntame)\s+)?(?:un\s+)?(?:factos?|datos?|curiosidad)(?:\s+(?:de|sobre)\s+(?:la\s+)?(?:rola|canci[oó]n|pista))?[?!.]*$""",
-        RegexOption.IGNORE_CASE
-    )
     private val bulletin by lazy { RoadBulletin(viewModel.state) }
     private val weatherCommand = Regex("""^(?:(?:alice|mon)[, ]+)?clima(?:\s+en\s+(.+?))?[?!.]*$""", RegexOption.IGNORE_CASE)
     private val newsCommand = Regex("""^(?:(?:alice|mon)[, ]+)?(?:dame\s+las\s+|las\s+)?(?:noticias|titulares)[?!.]*$""", RegexOption.IGNORE_CASE)
@@ -183,6 +177,11 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var announcedSearchRunId = -1L
     private var announcedFinishRunId = -1L
     private var announcedWaitingOnce = false
+
+    private val chooseHome = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        allowTemporaryExternalIntent = false
+        if (!MonHome.isDefault(this)) MonHome.setHomeEnabled(this, false)
+    }
 
     private val requestPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -243,7 +242,6 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
 
             delay(180L)
             boot.pushStep(62, "[ 0.65 ] [ OK ] Preparando reconocimiento de voz...")
-            initializeSpeechRecognizer()
 
             delay(180L)
             boot.pushStep(78, "[ 0.90 ] [ OK ] Cargando historial de chat y biblioteca...")
@@ -440,9 +438,18 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         val footerPurple = Color.rgb(181, 55, 242)
         val footerPink = Color.rgb(255, 42, 133)
         val footerButtons = listOf(
-            monButton(this, "INICIO ANDROID", "Inicio Android", footerPurple) {
+            monButton(this, "INICIO ANDROID", "Configurar Mon como inicio de Android", footerPurple) {
                 allowTemporaryExternalIntent = true
-                MonHome.enableHome(this)
+                if (MonHome.isDefault(this)) {
+                    MonHome.disableHome(this)
+                } else {
+                    MonHome.setHomeEnabled(this, true)
+                    runCatching { chooseHome.launch(MonHome.chooseHomeIntent(this)) }.onFailure {
+                        allowTemporaryExternalIntent = false
+                        MonHome.setHomeEnabled(this, false)
+                        dialogueBox.startDialogue(listOf("No pude abrir la selección de inicio de Android."))
+                    }
+                }
             },
             monButton(this, "ELEGIR VOZ", "Elegir voz", footerCyan, ::showVoicePicker),
             monButton(this, "ESCRIBIR", "Escribir", footerPurple) {
@@ -667,14 +674,6 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
-
-    private fun playMicReadyTone() {
-        runCatching {
-            val tone = ToneGenerator(AudioManager.STREAM_MUSIC, 72)
-            tone.startTone(ToneGenerator.TONE_PROP_BEEP, 85)
-            uiHandler.postDelayed({ runCatching { tone.release() } }, 180L)
-        }
-    }
 
     private fun finishBootSequence() {
         isBootComplete = true
@@ -950,7 +949,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             !canAnnounceBulletin() -> "voz desactivada o Alice ocupada"
             SystemClock.elapsedRealtime() - lastSpokenAt < 45_000 -> "Alice habló hace menos de 45 segundos"
             automaticallyAnnounced.get(track) == true -> "ya se anunció un dato de esta pista"
-            !hasOnlineConnection(this) -> "sin conexión a Internet"
+            !hasInternetRoute(this) -> "sin conexión a Internet"
             else -> null
         }
         if (reason != null) {
@@ -988,18 +987,18 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         val music = viewModel.music
         val track = music.currentUri ?: return "Primero selecciona una rola, Lily."
         val title = music.currentTitle ?: return "Primero selecciona una rola, Lily."
-        if (!hasOnlineConnection(this)) return "El estéreo todavía no tiene Internet. Intenta de nuevo al conectarlo."
-        dialogueBox.startDialogue(listOf("Consultando MusicBrainz para «$title»…"))
+        dialogueBox.startDialogue(listOf("Buscando en la web información sobre «$title»…"))
         return try {
-            nextTrackFact(track, title) ?: "MusicBrainz no encontró una coincidencia confiable para «$title». Revisa el título y el artista del archivo."
+            nextTrackFact(track, title) ?: if (hasInternetRoute(this)) {
+                "No encontré un dato confiable sobre «$title». Si el archivo tiene otro nombre, revisa el título y el artista."
+            } else {
+                "No encontré una conexión para buscar datos de «$title». Conecta el estéreo a Internet e inténtalo de nuevo."
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (error: AlbumArtwork.CatalogUnavailable) {
-            MonLogger.w("AliceDatos", "MusicBrainz respondió HTTP ${error.status}")
-            "MusicBrainz no respondió correctamente. Código ${error.status}. Prueba en un momento."
         } catch (error: Exception) {
             MonLogger.w("AliceDatos", "Consulta manual: ${error.javaClass.simpleName} ${error.message.orEmpty()}")
-            "Falló la conexión con MusicBrainz. Intenta de nuevo en un momento."
+            "Falló la búsqueda en Internet. Intenta de nuevo en un momento."
         }
     }
 
@@ -1059,18 +1058,22 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun initializeSpeechRecognizer() {
-        val recognizer = when {
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                SpeechRecognizer.isOnDeviceRecognitionAvailable(this) ->
-                runCatching { SpeechRecognizer.createOnDeviceSpeechRecognizer(this) }.getOrNull()
-            SpeechRecognizer.isRecognitionAvailable(this) ->
-                runCatching { SpeechRecognizer.createSpeechRecognizer(this) }.getOrNull()
-            else -> null
-        }
+        runCatching { speechRecognizer?.destroy() }
+        speechRecognizer = null
+        val online = hasOnlineConnection(this)
+        val standard = if (online && SpeechRecognizer.isRecognitionAvailable(this)) {
+            runCatching { SpeechRecognizer.createSpeechRecognizer(this) }.getOrNull()
+        } else null
+        val recognizer = standard ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            SpeechRecognizer.isOnDeviceRecognitionAvailable(this)
+        ) {
+            runCatching { SpeechRecognizer.createOnDeviceSpeechRecognizer(this) }.getOrNull()
+        } else null
         speechRecognizer = recognizer?.apply {
             setRecognitionListener(object : RecognitionListener {
+                private var latestPartial = ""
                 override fun onReadyForSpeech(params: Bundle?) {
-                    if (!isListening) return
+                    if (!isListening || speechRecognizer !== recognizer) return
                     onMicReadyForUser()
                 }
 
@@ -1078,12 +1081,12 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 override fun onRmsChanged(rmsdB: Float) {}
                 override fun onBufferReceived(buffer: ByteArray?) {}
                 override fun onEndOfSpeech() {
-                    if (isListening) styleMicButton(MicVisualState.PROCESSING)
+                    if (isListening && speechRecognizer === recognizer) styleMicButton(MicVisualState.PROCESSING)
                 }
 
                 override fun onError(error: Int) {
                     MonLogger.w("AliceVoz", "Error del reconocedor Android: código=$error")
-                    if (!isListening) return
+                    if (!isListening || speechRecognizer !== recognizer) return
                     if (error != SpeechRecognizer.ERROR_NO_MATCH &&
                         error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT &&
                         error != SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS
@@ -1094,6 +1097,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                         return
                     }
                     resetMicrophone()
+                    if (error == SpeechRecognizer.ERROR_NO_MATCH && submitSpeech(emptyList(), latestPartial)) return
                     val message = when (error) {
                         SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
                             "No entendí. Toca Hablar e inténtalo de nuevo."
@@ -1103,21 +1107,18 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 }
 
                 override fun onResults(results: Bundle?) {
-                    if (!isListening) return
+                    if (!isListening || speechRecognizer !== recognizer) return
                     resetMicrophone()
-                    val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                        ?.firstOrNull().orEmpty()
-                    if (text.isNotBlank() && isAppInForeground && !isAiBusy) {
-                        etUserInput.setText(text)
-                        triggerSend()
-                    }
+                    val candidates = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                    submitSpeech(candidates, latestPartial)
                 }
 
                 override fun onPartialResults(partialResults: Bundle?) {
-                    if (!isListening) return
+                    if (!isListening || speechRecognizer !== recognizer) return
                     val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         ?.firstOrNull().orEmpty()
                     if (partial.isNotBlank() && ::dialogueBox.isInitialized) {
+                        latestPartial = partial
                         dialogueBox.startDialogue(listOf("🎤 $partial"))
                     }
                 }
@@ -1129,7 +1130,6 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun onMicReadyForUser() {
         styleMicButton(MicVisualState.READY_LISTENING)
-        playMicReadyTone()
         if (::etUserInput.isInitialized) etUserInput.hint = "● Habla ahora..."
         if (::dialogueBox.isInitialized) {
             dialogueBox.startDialogue(listOf("● Te escucho, habla ahora..."))
@@ -1162,6 +1162,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun startListening() {
         if (isListening || isAiBusy || !isAppInForeground) return
+        initializeSpeechRecognizer()
         val recognizer = speechRecognizer
         hideKeyboard()
         // Stop Mon's own TTS and duck the music immediately so the mic hears Lily cleanly!
@@ -1183,12 +1184,9 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, "es-MX")
-                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, !hasOnlineConnection(this@Skull))
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 850L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 650L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 500L)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
             }
             recognizer.startListening(intent)
         } catch (error: Exception) {
@@ -1222,10 +1220,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                     )
                 }
                 resetMicrophone()
-                if (text.isNotBlank() && isAppInForeground && !isAiBusy) {
-                    etUserInput.setText(text)
-                    triggerSend()
-                } else if (isAppInForeground) {
+                if (!submitSpeech(listOf(text)) && isAppInForeground) {
                     dialogueBox.startDialogue(listOf("No entendí. Toca Hablar e inténtalo de nuevo."))
                 }
             } catch (cancelled: CancellationException) {
@@ -1240,6 +1235,17 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 MonLogger.e(TAG, "Motor de voz no compatible", error)
             }
         }
+    }
+
+    private fun submitSpeech(candidates: List<String>, partial: String = ""): Boolean {
+        if (!isAppInForeground || isAiBusy) return false
+        val first = candidates.firstOrNull().orEmpty()
+        val text = if (awaitingDownloadTitle || weatherCommand.matches(first) || newsCommand.matches(first)) first
+            else RoadChat.inferSpeech(candidates, partial)
+        if (text.isBlank()) return false
+        etUserInput.setText(text)
+        triggerSend()
+        return true
     }
 
     private fun stopListening() {
@@ -1298,9 +1304,8 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                     runCatching { engine.voice = chosen }
                     MonLogger.i(TAG, "TTS voz seleccionada: ${chosen.name} (local=${!chosen.isNetworkConnectionRequired}, female=$explicitFemale)")
                 }
-                // Always sound feminine: natural 1.08f for identified female voices, 1.22f if stereo only offers a generic/male voice
-                engine.setPitch(if (explicitFemale) 1.08f else 1.22f)
-                engine.setSpeechRate(1.12f)
+                engine.setPitch(1.0f)
+                engine.setSpeechRate(0.95f)
 
                 engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {}
@@ -1417,7 +1422,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 CyberDialogs.Action("PROBAR", Color.rgb(0, 240, 255), dismissOnClick = false) {
                     val v = options[selected]
                     if (engine.setVoice(v) == TextToSpeech.SUCCESS) {
-                        engine.setPitch(if (isIdentifiedFemale(v)) 1.08f else 1.22f)
+                        engine.setPitch(1.0f)
                         if (!ttsSwitch.isChecked) ttsSwitch.isChecked = true
                         speakGirlVoice("Hola Lily, soy Alice, tu copiloto.", releaseInputOnDone = false)
                     }
@@ -1425,7 +1430,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 CyberDialogs.Action("USAR VOZ", Color.rgb(255, 42, 133), dismissOnClick = false) { dialog ->
                     val v = options[selected]
                     if (engine.setVoice(v) == TextToSpeech.SUCCESS) {
-                        engine.setPitch(if (isIdentifiedFemale(v)) 1.08f else 1.22f)
+                        engine.setPitch(1.0f)
                         viewModel.state.put("selected_voice", v.name)
                         saved = true
                         if (!ttsSwitch.isChecked) ttsSwitch.isChecked = true
@@ -1664,7 +1669,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         setInputState(false)
 
         aiJob = lifecycleScope.launch {
-            if (factCommand.matches(input)) {
+            if (RoadChat.wantsFact(input)) {
                 sayDownloadStatus(requestTrackFact())
                 return@launch
             }
@@ -1713,7 +1718,12 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                         RoadChat.Command.NEXT -> music.step(1)
                         RoadChat.Command.PREVIOUS -> music.step(-1)
                     }
-                    music.error ?: if (command == RoadChat.Command.PAUSE) "Música en pausa." else "Va, Lily."
+                    music.error ?: when (command) {
+                        RoadChat.Command.PLAY -> listOf("Va, Lily. Que suene la música.", "Ya está sonando.", "Ahí va la música.").random()
+                        RoadChat.Command.PAUSE -> listOf("Música en pausa.", "Listo, Lily. Pausé la rola.", "Dejé la música en pausa.").random()
+                        RoadChat.Command.NEXT -> listOf("Va la siguiente.", "Cambié de rola.", "Vamos con otra canción.").random()
+                        RoadChat.Command.PREVIOUS -> listOf("Volvemos a la anterior.", "Ahí va la rola anterior.", "Regresé una pista.").random()
+                    }
                 }
             }
 

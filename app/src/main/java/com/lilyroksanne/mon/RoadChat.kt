@@ -8,14 +8,78 @@ import java.util.Locale
 internal object RoadChat {
     enum class Command { PLAY, PAUSE, NEXT, PREVIOUS }
 
-    fun command(input: String): Command? = when (withoutName(input)) {
-        "pon musica", "pon una rola", "pon una cancion", "reproduce musica", "reproducir",
-        "continua la musica", "reanuda la musica", "dale play", "play" -> Command.PLAY
-        "pausa", "pausa la musica", "deten la musica", "para la musica", "pausala" -> Command.PAUSE
-        "siguiente", "siguiente cancion", "siguiente rola", "cambia de cancion",
-        "cambia la rola", "otra rola" -> Command.NEXT
-        "anterior", "cancion anterior", "rola anterior", "regresa una cancion" -> Command.PREVIOUS
-        else -> null
+    private val musicPhrases = mapOf(
+        Command.PLAY to listOf("pon musica", "pon una rola", "pon una cancion", "pon algo de musica",
+            "reproduce musica", "reproducir", "continua la musica", "reanuda la musica", "dale play",
+            "play", "ponle play", "sigue la musica", "vuelve a poner la musica", "dale a la musica"),
+        Command.PAUSE to listOf("pausa", "pausa la musica", "deten la musica", "para la musica",
+            "pausala", "pon pausa", "ponle pausa", "para la rola", "pausa la cancion", "deten la reproduccion"),
+        Command.NEXT to listOf("siguiente", "siguiente cancion", "siguiente rola", "cambia de cancion",
+            "cambia la rola", "otra rola", "pon la siguiente", "pasa a la siguiente", "pasa la cancion",
+            "salta esta rola", "pon otra cancion", "brinca esta rola", "pasa de rola"),
+        Command.PREVIOUS to listOf("anterior", "cancion anterior", "rola anterior", "regresa una cancion",
+            "pon la anterior", "vuelve a la anterior", "regresa una rola", "regresa a la cancion anterior")
+    )
+    private val nowPlayingPhrases = listOf("que suena", "que rola suena", "que cancion es",
+        "cual es esta rola", "que estamos escuchando", "como se llama esta cancion",
+        "como se llama esta rola", "dime que rola suena", "que cancion esta sonando")
+    private val factPhrases = listOf("dato", "datos", "facto", "factos", "curiosidad", "dato de la rola",
+        "dame un dato de la rola", "dame un dato de la cancion", "dime un dato de la cancion", "dame un dato curioso",
+        "dime algo de esta rola", "cuentame algo de esta cancion", "busca un dato de esta rola",
+        "busca esta cancion en internet", "cuentame la historia de esta rola")
+    private val factPattern = Regex(
+        """(?:(?:dame|dime|cuentame|busca|buscame) )?(?:un |una )?(?:factos?|datos?(?: curiosos?)?|curiosidad|algo)(?: (?:de|sobre) (?:(?:la|esta) )?(?:rola|cancion|pista|musica))?"""
+    )
+
+    private fun phrase(input: String) = withoutName(input).removePrefix("por favor ").removeSuffix(" por favor")
+
+    fun command(input: String): Command? = musicPhrases.entries.firstOrNull { phrase(input) in it.value }?.key
+
+    fun wantsNowPlaying(input: String): Boolean = phrase(input) in nowPlayingPhrases
+
+    fun wantsFact(input: String): Boolean = phrase(input).let {
+        it in factPhrases || (it != "algo" && !it.endsWith(" algo") && factPattern.matches(it))
+    }
+
+    private val voicePhrases = musicPhrases.values.flatten() + nowPlayingPhrases + factPhrases
+
+    fun inferSpeech(alternatives: List<String>, partial: String = ""): String {
+        val first = alternatives.firstOrNull { it.isNotBlank() }.orEmpty()
+        if (isKnownSpeech(first)) return first
+        val key = phrase(first)
+        val partialKey = phrase(partial)
+        if (partialKey.length > key.length && (key.isBlank() || partialKey.startsWith(key)) &&
+            isKnownSpeech(partial)
+        ) return partial
+        alternatives.dropWhile { it.isBlank() }.drop(1).firstOrNull(::isKnownSpeech)?.let { return it }
+        if (key.isBlank() || key.split(' ').size < 2) return first
+        val candidates = voicePhrases.filter { closePhrase(key, it) }
+        val intents = candidates.groupBy { command(it)?.name ?: if (wantsFact(it)) "fact" else "playing" }
+        return intents.values.singleOrNull()?.firstOrNull() ?: first
+    }
+
+    private fun isKnownSpeech(input: String): Boolean {
+        val key = phrase(input)
+        return command(input) != null || wantsFact(input) || wantsNowPlaying(input) ||
+            downloadQuery(input) != null || clock.matches(key) ||
+            conversations.any { it.first.matches(key) }
+    }
+
+    private fun closePhrase(heard: String, expected: String): Boolean {
+        val actual = heard.split(' ')
+        val target = expected.split(' ')
+        if (actual.size != target.size) return false
+        val changed = actual.indices.filter { actual[it] != target[it] }.singleOrNull() ?: return false
+        val word = actual[changed]
+        val correct = target[changed]
+        if (changed == actual.lastIndex && (word.length >= 3 || (word.length == 2 && correct.length == 4)) &&
+            correct.length - word.length in 1..3 && correct.startsWith(word)
+        ) return true
+        if (minOf(word.length, correct.length) < 4 || kotlin.math.abs(word.length - correct.length) > 1) return false
+        if (word.length == correct.length) return word.indices.count { word[it] != correct[it] } == 1
+        val shorter = if (word.length < correct.length) word else correct
+        val longer = if (word.length > correct.length) word else correct
+        return longer.indices.any { longer.removeRange(it, it + 1) == shorter }
     }
 
     private val download = Regex(
@@ -47,11 +111,35 @@ internal object RoadChat {
             .replace(Regex("\\p{M}+"), "")
             .replace(Regex("[^a-z0-9]+"), " ")
             .trim()
-            .removePrefix("alice ").removePrefix("mon ")
+            .replace(Regex("^(?:(?:oye|hey|alice|mon) )+"), "")
 
     private val clock = Regex("(?:(?:dime|sabes) )?(?:que hora es|la hora|hora)(?: por favor)?")
 
     private val conversations = listOf(
+        Regex("\b(buen viaje|ya vamonos|hora de salir|salimos)\b") to listOf(
+            "Que tengas buen camino. ¿Con qué rola arrancamos?",
+            "Ya estoy lista. Dime «pon música» cuando quieras.",
+            "Buen viaje, Lily. Aquí voy de copiloto."
+        ),
+        Regex("\b(dime algo bonito|animame|necesito animos|mal dia)\b") to listOf(
+            "Un mal día no se queda para siempre. Vamos un tramo a la vez.",
+            "Te acompaño, Lily. Podemos poner una rola que te guste.",
+            "Hoy también se vale ir a tu ritmo."
+        ),
+        Regex("\b(que te gusta|musica favorita|te gusta la musica|recomiendame un genero)\b") to listOf(
+            "Para un camino largo, me gusta empezar con rock y terminar con algo tranquilo.",
+            "Hoy se me antoja un buen bajo. ¿Qué tal funk?",
+            "Depende del viaje. Un poco de cumbia siempre levanta el ánimo."
+        ),
+        Regex("\b(tengo hambre|vamos a comer|antojo|necesito cafe)\b") to listOf(
+            "A veces una parada para comer mejora todo el viaje.",
+            "Un descanso y algo rico suenan bien, Lily.",
+            "Voto por una parada cuando te quede de paso."
+        ),
+        Regex("\b(tengo sueno|me estoy durmiendo|me da sueno)\b") to listOf(
+            "Si vas manejando y tienes sueño, busca un lugar seguro para detenerte y descansar.",
+            "Tómate una pausa en un lugar seguro, Lily. La música puede esperar."
+        ),
         Regex("\\b(quien eres|como te llamas|presentate)\\b") to listOf(
             "Soy Alice. Tú llevas el volante, yo pongo la música.",
             "Alice, tu copiloto de cabecera. Mi cinturón es virtual.",
@@ -135,10 +223,6 @@ internal object RoadChat {
             "Cada género tiene su momento. Échale un ojo a Biblioteca.",
             "El estéreo está listo. Di «pon una rola»."
         )
-    )
-
-    fun wantsNowPlaying(input: String): Boolean = withoutName(input) in setOf(
-        "que suena", "que rola suena", "que cancion es", "cual es esta rola", "que estamos escuchando"
     )
 
     fun startupLine(): String = startupLines.random()

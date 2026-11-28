@@ -19,7 +19,7 @@ import java.util.zip.ZipInputStream
 /**
  * Optimized offline Spanish speech recognizer powered by Vosk:
  * - Caches the unpacked Vosk Model in RAM across calls (cuts startup from ~5s down to <80ms).
- * - Streams 50ms audio frames and monitors partial results for fast ~1.0s end-of-speech cutoff,
+ * - Streams 50ms audio frames and monitors partial results for an end-of-speech grace period,
  *   so short car commands ("pon música", "siguiente rola") respond almost immediately.
  */
 internal class OfflineMonSpeech(private val context: Context) {
@@ -61,9 +61,10 @@ internal class OfflineMonSpeech(private val context: Context) {
 
                 val samples = ShortArray(800) // 50ms chunks for fast partial updates & endpointing
                 val startMs = SystemClock.elapsedRealtime()
-                val maxTotalDeadline = startMs + 7_500L
+                val maxTotalDeadline = startMs + 11_000L
                 val noSpeechDeadline = startMs + 5_000L
 
+                val segments = mutableListOf<String>()
                 var lastPartial = ""
                 var lastSpeechChangeMs = 0L
 
@@ -76,30 +77,33 @@ internal class OfflineMonSpeech(private val context: Context) {
                     if (count > 0) {
                         if (recognizer.acceptWaveForm(samples, count)) {
                             val phrase = extractField(recognizer.result, "text")
-                            if (phrase.isNotBlank()) return@withLock phrase
+                            if (phrase.isNotBlank()) {
+                                segments += phrase
+                                lastPartial = ""
+                                lastSpeechChangeMs = now
+                            }
                         } else {
                             val partial = extractField(recognizer.partialResult, "partial")
                             if (partial.isNotBlank() && partial != lastPartial) {
                                 lastPartial = partial
                                 lastSpeechChangeMs = now
-                                onPartial(partial)
+                                onPartial((segments + partial).joinToString(" "))
                             }
                         }
                     }
 
-                    // Fast endpointing: once user spoke and stopped changing for 1.05s, finalize immediately!
-                    if (lastPartial.isNotBlank() && (now - lastSpeechChangeMs) >= 1_050L) {
+                    if (lastSpeechChangeMs > 0 && (now - lastSpeechChangeMs) >= 1_650L) {
                         val finalized = extractField(recognizer.finalResult, "text")
-                        return@withLock finalized.ifBlank { lastPartial }
+                        return@withLock (segments + finalized.ifBlank { lastPartial }).filter(String::isNotBlank).joinToString(" ")
                     }
 
                     // No speech detected at all within 5s -> stop waiting
-                    if (lastPartial.isBlank() && now >= noSpeechDeadline) {
+                    if (lastSpeechChangeMs == 0L && now >= noSpeechDeadline) {
                         break
                     }
                 }
                 val finalPhrase = extractField(recognizer.finalResult, "text")
-                finalPhrase.ifBlank { lastPartial }
+                (segments + finalPhrase.ifBlank { lastPartial }).filter(String::isNotBlank).joinToString(" ")
             } finally {
                 runCatching { recorder.stop() }
                 recorder.release()

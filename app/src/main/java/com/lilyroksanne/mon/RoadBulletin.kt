@@ -18,6 +18,12 @@ internal fun hasOnlineConnection(context: Context): Boolean {
         ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
 }
 
+internal fun hasInternetRoute(context: Context): Boolean {
+    val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    return manager.getNetworkCapabilities(manager.activeNetwork)
+        ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+}
+
 internal class RoadBulletin(private val state: MonStateStore) {
     val city: String? get() = state.get("weatherCity")
 

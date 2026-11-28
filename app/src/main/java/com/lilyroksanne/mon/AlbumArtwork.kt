@@ -67,7 +67,7 @@ internal class AlbumArtwork(private val context: Context) {
     }
 
     private fun readMetadata(track: Uri, fallback: String): Metadata {
-        val parts = fallback.replace('_', ' ').split(" - ", limit = 2)
+        val parts = cleanTrackLabel(fallback).split(Regex("""\s+[-–—]\s+"""), limit = 2)
         val guessedTitle = parts.last()
         val guessedArtist = if (parts.size == 2) parts.first() else ""
         return runCatching {
@@ -129,11 +129,32 @@ internal class AlbumArtwork(private val context: Context) {
     }
 
     suspend fun facts(track: Uri, fallbackTitle: String): List<String> {
-        MonLogger.i("AliceDatos", "Consultando MusicBrainz")
-        val tags = readMetadata(track, fallbackTitle)
-        val records = recordingsFor(tags, reportHttpError = true) ?: return emptyList()
+        val original = readMetadata(track, fallbackTitle)
+        val tags = original.copy(title = cleanTrackLabel(original.title), artist = cleanTrackLabel(original.artist))
+        if (tags.title.isBlank()) return emptyList()
+        val web = try {
+            webFacts(tags)
+        } catch (error: java.io.IOException) {
+            MonLogger.w("AliceDatos", "Falló la búsqueda web: ${error.javaClass.simpleName}")
+            emptyList()
+        }
+        if (web.isNotEmpty()) return web
+        val catalog = try {
+            itunesFacts(tags)
+        } catch (error: java.io.IOException) {
+            MonLogger.w("AliceDatos", "Falló iTunes: ${error.javaClass.simpleName}")
+            emptyList()
+        } catch (error: org.json.JSONException) {
+            MonLogger.w("AliceDatos", "iTunes devolvió una respuesta sin datos legibles")
+            emptyList()
+        }
+        if (catalog.isNotEmpty()) return catalog
+        val records = recordingsFor(tags) ?: return emptyList()
         val matches = (0 until records.length()).mapNotNull { records.optJSONObject(it) }
-            .filter { normalized(it.optString("title")) == normalized(tags.title) }
+            .filter {
+                normalized(it.optString("title")) == normalized(tags.title) &&
+                    (tags.artist.isBlank() || artistKey(artistCredit(it)) == artistKey(tags.artist))
+            }
         MonLogger.i("AliceDatos", "Resultados=${records.length()}; coincidencias=${matches.size}; artista informado=${tags.artist.isNotBlank()}")
         if (tags.artist.isBlank() && matches.map(::artistCredit).filter { it.isNotBlank() }.distinct().size > 1) {
             return emptyList()
@@ -156,6 +177,104 @@ internal class AlbumArtwork(private val context: Context) {
         }
     }
 
+    private fun artistKey(value: String): String =
+        normalized(value).replace(Regex("""^(?:the|los|las) (?=.{3,}$)"""), "")
+
+    private fun cleanTrackLabel(value: String): String = value.trim()
+        .replace(Regex("""(?i)\.(?:mp3|m4a|flac|wav)$"""), "")
+        .replace('_', ' ')
+        .replace(Regex("""^\s*\d{1,3}[.)]\s+"""), "")
+        .replace(Regex("""(?i)\s*[\[(](?:v[ií]deo oficial|official (?:music )?video|official audio|audio oficial|lyrics?|letra|hd|4k)[\])]\s*$"""), "")
+        .trim()
+
+    private fun itunesFacts(tags: Metadata): List<String> {
+        val term = listOf(tags.title, tags.artist).filter(String::isNotBlank).joinToString(" ")
+        val address = Uri.parse("https://itunes.apple.com/search").buildUpon()
+            .appendQueryParameter("term", term.take(240))
+            .appendQueryParameter("country", "MX")
+            .appendQueryParameter("media", "music")
+            .appendQueryParameter("entity", "song")
+            .appendQueryParameter("limit", "20")
+            .build()
+        val body = get(address.toString(), setOf("itunes.apple.com"), 512 * 1024) ?: return emptyList()
+        val results = JSONObject(body.toString(Charsets.UTF_8)).optJSONArray("results") ?: return emptyList()
+        val title = normalized(tags.title)
+        val artist = artistKey(tags.artist)
+        val matches = (0 until results.length()).mapNotNull(results::optJSONObject).filter {
+            it.optString("kind") == "song" && normalized(it.optString("trackName")) == title &&
+                (artist.isBlank() || artistKey(it.optString("artistName")) == artist)
+        }
+        if (artist.isBlank()) {
+            val identities = matches.map { normalized(it.optString("artistName")) }.distinct()
+            if (identities.size != 1 || identities.first().isBlank()) return emptyList()
+        }
+        val record = matches.firstOrNull {
+            tags.album.isNotBlank() && normalized(it.optString("collectionName")) == normalized(tags.album)
+        } ?: matches.firstOrNull { !LIVE_EDITION.containsMatchIn(normalized(it.optString("collectionName"))) }
+            ?: matches.firstOrNull() ?: return emptyList()
+        val track = record.optString("trackName")
+        val performer = record.optString("artistName")
+        val album = record.optString("collectionName")
+        val year = record.optString("releaseDate").take(4).toIntOrNull()
+        return buildList {
+            if (album.isNotBlank() && performer.isNotBlank()) add("iTunes incluye «$track», de $performer, en «$album».")
+            if (year != null) add("iTunes fecha esta edición de «$track» en $year.")
+        }
+    }
+
+    private fun webFacts(tags: Metadata): List<String> {
+        val title = normalized(tags.title)
+        val artist = normalized(tags.artist)
+        if (title.isBlank()) return emptyList()
+
+        if (artist.isBlank() && title.split(' ').size < 2) return emptyList()
+        val query = listOf(tags.title, tags.artist, "canción historia lanzamiento").filter(String::isNotBlank)
+            .joinToString(" ") { it.replace("\"", " ").take(120) }
+        val address = Uri.parse("https://html.duckduckgo.com/html/").buildUpon()
+            .appendQueryParameter("q", query)
+            .appendQueryParameter("kl", "mx-es")
+            .build()
+        val page = get(
+            address.toString(), setOf("duckduckgo.com"), 512 * 1024, acceptLanguage = "es-MX, es;q=0.9"
+        )
+            ?.toString(Charsets.UTF_8) ?: return emptyList()
+
+        val results = WEB_RESULT.findAll(page).toList()
+        return results.asSequence().mapIndexedNotNull { index, result ->
+            val end = results.getOrNull(index + 1)?.range?.first ?: page.length
+            val snippetStart = result.range.last + 1
+            val snippetHtml = WEB_SNIPPET.find(page.substring(snippetStart, minOf(end, snippetStart + 4_000)))
+                ?.groupValues?.get(1) ?: return@mapIndexedNotNull null
+            val attrs = result.groupValues[1]
+            val href = WEB_HREF.find(attrs)?.groupValues?.get(1) ?: return@mapIndexedNotNull null
+            val link = Uri.parse(cleanHtml(href).let { if (it.startsWith("//")) "https:$it" else it })
+            if (link.scheme !in setOf("https", "http") || link.isOpaque) return@mapIndexedNotNull null
+            val source = if (link.host in setOf("duckduckgo.com", "html.duckduckgo.com") && link.path == "/l/") {
+                Uri.parse(link.getQueryParameter("uddg") ?: return@mapIndexedNotNull null)
+            } else link
+            val host = source.host?.removePrefix("www.") ?: return@mapIndexedNotNull null
+            if (source.scheme !in setOf("https", "http") || !WEB_HOST.matches(host)) return@mapIndexedNotNull null
+
+            val headline = cleanHtml(result.groupValues[2])
+            val snippet = cleanHtml(snippetHtml)
+            val identity = " ${normalized("$headline $snippet")} "
+            if (" $title " !in identity || (artist.isNotBlank() && " $artist " !in identity)) {
+                return@mapIndexedNotNull null
+            }
+            val fact = WEB_FACT_SENTENCE.findAll(snippet).map { it.value.trim() }.firstOrNull {
+                val sentence = normalized(it)
+                it.length in 30..280 && SPANISH_FACT_WORDS.containsMatchIn(sentence) &&
+                    SPANISH_CONTEXT.findAll(sentence).map { match -> match.value }.distinct().take(2).count() == 2
+            } ?: return@mapIndexedNotNull null
+            "Según $host: $fact"
+        }.distinct().take(4).toList()
+    }
+
+    private fun cleanHtml(html: String): String =
+        android.text.Html.fromHtml(html, android.text.Html.FROM_HTML_MODE_COMPACT)
+            .toString().replace(Regex("\\s+"), " ").trim()
+
+
     private fun artistCredit(record: JSONObject): String {
         val credits = record.optJSONArray("artist-credit") ?: return ""
         return (0 until credits.length()).mapNotNull { credits.optJSONObject(it) }.joinToString("") {
@@ -163,7 +282,7 @@ internal class AlbumArtwork(private val context: Context) {
         }.trim()
     }
 
-    private suspend fun recordingsFor(tags: Metadata, reportHttpError: Boolean = false): JSONArray? {
+    private suspend fun recordingsFor(tags: Metadata): JSONArray? {
         val query = buildString {
             append("recording:\"").append(quote(tags.title)).append('"')
             if (tags.artist.isNotBlank()) append(" AND artist:\"").append(quote(tags.artist)).append('"')
@@ -173,16 +292,16 @@ internal class AlbumArtwork(private val context: Context) {
             .appendQueryParameter("query", query)
             .appendQueryParameter("limit", "6")
             .build()
-        return musicBrainz(url.toString(), reportHttpError)?.let {
+        return musicBrainz(url.toString())?.let {
             JSONObject(it.toString(Charsets.UTF_8)).optJSONArray("recordings")
         }
     }
 
-    private suspend fun musicBrainz(address: String, reportHttpError: Boolean = false): ByteArray? = rateLimit.withLock {
+    private suspend fun musicBrainz(address: String): ByteArray? = rateLimit.withLock {
         val wait = 1_100L - (SystemClock.elapsedRealtime() - previousRequest)
         if (wait > 0) delay(wait)
         previousRequest = SystemClock.elapsedRealtime()
-        get(address, setOf("musicbrainz.org"), 512 * 1024, reportHttpError)
+        get(address, setOf("musicbrainz.org"), 512 * 1024)
     }
 
     private fun cover(kind: String, id: String): Bitmap? =
@@ -218,10 +337,8 @@ internal class AlbumArtwork(private val context: Context) {
         }
     }
 
-    class CatalogUnavailable(val status: Int) : java.io.IOException("MusicBrainz HTTP $status")
-
     private fun get(
-        address: String, hosts: Set<String>, limit: Int, reportHttpError: Boolean = false
+        address: String, hosts: Set<String>, limit: Int, acceptLanguage: String? = null
     ): ByteArray? {
         var url = URL(address)
         repeat(5) {
@@ -233,15 +350,13 @@ internal class AlbumArtwork(private val context: Context) {
                 connection.connectTimeout = 5_000
                 connection.readTimeout = 6_000
                 connection.setRequestProperty("User-Agent", "MonEstereo/2.8 (https://github.com/liliroksanne/moncarplay)")
+                acceptLanguage?.let { connection.setRequestProperty("Accept-Language", it) }
                 val status = connection.responseCode
                 if (status in setOf(301, 302, 303, 307, 308)) {
                     val location = connection.getHeaderField("Location") ?: return null
                     url = URL(url, location.replaceFirst(Regex("^http://"), "https://"))
                 } else {
-                    if (status !in 200..299) {
-                        if (reportHttpError) throw CatalogUnavailable(status)
-                        return null
-                    }
+                    if (status !in 200..299) return null
                     if (connection.contentLengthLong > limit) return null
                     return connection.inputStream.use { input ->
                         val output = java.io.ByteArrayOutputStream()
@@ -303,6 +418,25 @@ internal class AlbumArtwork(private val context: Context) {
             .trim()
 
     private companion object {
+        val LIVE_EDITION = Regex("""\b(en vivo|live|en directo)\b""")
+        val WEB_RESULT = Regex(
+            """<a\b([^>]*\bclass=["'][^"']*\bresult__a\b[^"']*["'][^>]*)>(.*?)</a>""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+        )
+        val WEB_SNIPPET = Regex(
+            """<a\b[^>]*\bclass=["'][^"']*\bresult__snippet\b[^"']*["'][^>]*>(.*?)</a>""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+        )
+        val WEB_HREF = Regex("""\bhref=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+        val WEB_HOST = Regex("""[a-zA-Z0-9.-]+""")
+        val WEB_FACT_SENTENCE = Regex("""[^.!?…]+[.!?](?=\s|$)""")
+        val SPANISH_FACT_WORDS = Regex(
+            """\b(lanzad[oa]s?|lanzo|lanzamiento|publicad[oa]s?|publico|grabad[oa]s?|grabo|compuest[oa]s?|compuso|compusieron|compusimos|escrit[oa]s?|escribio|estrenad[oa]s?|estreno|debuto|popularizad[oa]s?|popularizo|popularizarian|pertenece|incluyo|incluida|incluido)\b"""
+        )
+        val SPANISH_CONTEXT = Regex(
+            """\b(la|las|el|los|una|unos|del|desde|para|por|fue|como|cancion|sencillo|grupo|banda|disco)\b"""
+        )
+
         const val MAX_EDGE = 480
         val rateLimit = Mutex()
         var previousRequest = -1_100L

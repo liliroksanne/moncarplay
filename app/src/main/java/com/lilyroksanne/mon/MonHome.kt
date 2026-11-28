@@ -1,10 +1,12 @@
 package com.lilyroksanne.mon
 
 import android.app.Activity
+import android.app.role.RoleManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -58,12 +60,22 @@ class MonHome : Activity() {
             showHomeSettings(activity)
         }
 
-        fun enableHome(activity: Activity) {
-            activity.packageManager.setComponentEnabledSetting(
-                ComponentName(activity, MonHome::class.java),
-                PackageManager.COMPONENT_ENABLED_STATE_ENABLED, PackageManager.DONT_KILL_APP
+        fun setHomeEnabled(context: Context, enabled: Boolean) {
+            val state = if (enabled) PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                else PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+            context.packageManager.setComponentEnabledSetting(
+                ComponentName(context, MonHome::class.java), state, PackageManager.DONT_KILL_APP
             )
-            showHomeSettings(activity)
+        }
+
+        fun chooseHomeIntent(context: Context): Intent {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val roles = context.getSystemService(RoleManager::class.java)
+                if (roles != null && roles.isRoleAvailable(RoleManager.ROLE_HOME)) {
+                    return roles.createRequestRoleIntent(RoleManager.ROLE_HOME)
+                }
+            }
+            return Intent(Settings.ACTION_HOME_SETTINGS)
         }
 
         private fun showHomeSettings(activity: Activity) {
