@@ -85,9 +85,7 @@ internal class Mp3Panel(
     }
 
     private val statusHeader = CyberStatusHeader(context)
-    private val visualizer = CyberVisualizerView(context).apply {
-        frameDelayMs = if (limitedMemory) 165L else 100L
-    }
+    private val visualizer = CyberVisualizerView(context, limitedMemory)
 
     private val factButton = cyberButton("DATO", "Buscar un dato de la rola", neonCyan, onFactTap)
     private val equalizerButton = cyberButton("EQ", "Abrir ecualizador", neonCyan, ::showEqualizer)

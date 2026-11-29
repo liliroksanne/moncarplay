@@ -264,7 +264,6 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             delay(180L)
             boot.pushStep(92, "[ 1.15 ] [ OK ] Enlazando servicio Drive en segundo plano...")
             DriveSyncStatus.restore(applicationContext)
-            DriveSyncJob.registerNetworkObserver(applicationContext)
             observeDriveSync()
 
             delay(180L)
@@ -272,15 +271,17 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             delay(160L)
 
             finishBootSequence()
-            DriveSyncJob.start(applicationContext, force = true)
             if (!limitedMemory) preWarmOfflineSpeech()
+            delay(if (limitedMemory) 5_000L else 1_000L)
+            DriveSyncJob.registerNetworkObserver(applicationContext)
+            DriveSyncJob.start(applicationContext)
         }
     }
 
     private fun preWarmOfflineSpeech() {
         if (offlineWarmupJob?.isActive == true) return
         offlineWarmupJob = lifecycleScope.launch(Dispatchers.IO) {
-            runCatching { OfflineMonSpeech(applicationContext).warmUp() }
+            runCatching { AutomaticWork.tryRun(applicationContext) { OfflineMonSpeech(applicationContext).warmUp() } }
                 .onFailure { MonLogger.w(TAG, "Warmup de voz offline omitido: ${it.message}") }
         }
     }
@@ -309,6 +310,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
             frameIntervalMillis = if (limitedMemory) 165L else 105L
+            setCharacterSizePx(if (limitedMemory) 36f else 32f)
             minWaitSeconds = 0.5f
             maxWaitSeconds = 0.95f
             setImageFrames(
@@ -661,7 +663,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
 
     private fun refreshArtwork(panel: Mp3Panel) {
-        if (!isAppInForeground) return
+        if (!isAppInForeground || !isBootComplete) return
         val music = viewModel.music
         val uri = music.currentUri
         val title = music.currentTitle
@@ -677,7 +679,16 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         val needsGenre = music.currentGenre == "Sin género"
         artworkJob = lifecycleScope.launch {
             val artwork = try {
-                withContext(Dispatchers.IO) { albumArtwork.load(uri, title, needsGenre) }
+                var result: AlbumArtwork.Result? = null
+                while (isAppInForeground && artworkTrack == uri && result == null) {
+                    if (!isListening && !isAiBusy) {
+                        result = AutomaticWork.tryRun(applicationContext) {
+                            withContext(Dispatchers.IO) { albumArtwork.load(uri, title, needsGenre) }
+                        }
+                    }
+                    if (result == null) delay(5_000L)
+                }
+                result
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -906,7 +917,9 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             if (!ttsSwitch.isChecked) return@launch
             val greeting = RoadChat.startupLine()
             val online = hasOnlineConnection(this@Skull)
-            val weather = if (online && bulletin.city != null) fetchBulletin { radioWeather() } else null
+            val weather = if (online && bulletin.city != null && canAnnounceBulletin()) {
+                AutomaticWork.tryRun(applicationContext) { fetchBulletin { radioWeather() } }
+            } else null
             repeat(6) {
                 if (canAnnounceBulletin()) {
                     greetedThisSession = true
@@ -960,7 +973,9 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         factJob = lifecycleScope.launch {
             delay(20_000L)
             while (true) {
-                delay(if (announceTrackFactIfQuiet()) 12 * 60_000L else 30_000L)
+                val complete = canAnnounceBulletin() &&
+                    AutomaticWork.tryRun(applicationContext) { announceTrackFactIfQuiet() } == true
+                delay(if (complete) 12 * 60_000L else 30_000L)
             }
         }
     }
@@ -1049,8 +1064,10 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 val online = hasOnlineConnection(this@Skull)
                 val choice = kotlin.random.Random.nextInt(3)
                 val brief = when {
-                    online && choice == 0 -> fetchBulletin { headlines() }
-                    online && choice == 1 && bulletin.city != null -> fetchBulletin { radioWeather() }
+                    online && choice == 0 ->
+                        AutomaticWork.tryRun(applicationContext) { fetchBulletin { headlines() } }
+                    online && choice == 1 && bulletin.city != null ->
+                        AutomaticWork.tryRun(applicationContext) { fetchBulletin { radioWeather() } }
                     else -> null
                 }
                 if (brief != null && canAnnounceBulletin() && SystemClock.elapsedRealtime() - lastSpokenAt >= 90_000) {
@@ -1189,10 +1206,10 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         initializeSpeechRecognizer()
         val recognizer = speechRecognizer
         hideKeyboard()
-        // Stop Mon's own TTS and duck the music immediately so the mic hears Lily cleanly!
+        // Duck music first, then stop any active TTS so music never blasts into the mic
+        viewModel.music.setMicDucking(true)
         tts?.stop()
         finishUtterance(activeUtteranceId)
-        viewModel.music.setMicDucking(true)
 
         isListening = true
         styleMicButton(MicVisualState.PREPARING)
@@ -1509,11 +1526,15 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         val utteranceId = "mon-${++utteranceCounter}"
         activeUtteranceId = utteranceId
         unlockAfterUtterance = releaseInputOnDone
-        viewModel.music.setSpeechDucking(true)
+        viewModel.music.pauseForSpeech()
         uiHandler.removeCallbacks(resetSpeechVolume)
         uiHandler.postDelayed(resetSpeechVolume, 40_000L)
-        val queued = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, Bundle(), utteranceId)
-        MonLogger.d("AliceVoz", "Resultado al enviar respuesta a TTS: $queued")
+        val params = Bundle().apply {
+            putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, android.media.AudioManager.STREAM_MUSIC)
+            putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, viewModel.music.voiceVolumeGain)
+        }
+        val queued = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+        MonLogger.d("AliceVoz", "Resultado al enviar respuesta a TTS: $queued (vol=${viewModel.music.voiceVolumeGain})")
         if (queued != TextToSpeech.SUCCESS) finishUtterance(utteranceId)
     }
 
@@ -1521,7 +1542,9 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (id == null || id != activeUtteranceId) return
         activeUtteranceId = null
         uiHandler.removeCallbacks(resetSpeechVolume)
-        viewModel.music.setSpeechDucking(false)
+        if (isAppInForeground) {
+            viewModel.music.resumeAfterSpeech()
+        }
         if (unlockAfterUtterance) setInputState(true)
         unlockAfterUtterance = false
     }
@@ -1600,6 +1623,11 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         greetingJob?.cancel()
         greetingJob = null
         stopListening()
+        if (artworkJob?.isActive == true) {
+            artworkJob?.cancel()
+            artworkJob = null
+            artworkTrack = null
+        }
         if (::matrixView.isInitialized) matrixView.setAnimationRunning(false)
         if (::musicPanel.isInitialized) musicPanel.setPanelActive(false)
         if (::musicPanel.isInitialized) {

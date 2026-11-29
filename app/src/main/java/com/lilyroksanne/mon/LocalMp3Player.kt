@@ -57,6 +57,7 @@ internal class LocalMp3Player(
     var shuffle: Boolean = state.bool("shuffle", false)
         private set
     private var speechDucking = false
+    private var pausedForSpeech = false
     private var micDucking = false
     private val shuffled = mutableListOf<Int>()
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -210,15 +211,37 @@ internal class LocalMp3Player(
         load(queue[goal].position)
     }
 
+    val voiceVolumeGain: Float
+        get() = ((volume / 100f)).coerceIn(0.17f, 1f)
+
     fun setVolumeLevel(value: Int) {
         volume = value.coerceIn(0, 100)
         state.put("volume", volume.toString())
         applyVolume()
     }
 
+    fun pauseForSpeech() {
+        speechDucking = true
+        if (playWhenReady) {
+            pausedForSpeech = true
+            playWhenReady = false
+            if (ready) runCatching { player?.pause() }
+            notifyChanged()
+        }
+    }
+
+    fun resumeAfterSpeech() {
+        speechDucking = false
+        if (pausedForSpeech) {
+            pausedForSpeech = false
+            play()
+        } else {
+            applyVolume()
+        }
+    }
+
     fun setSpeechDucking(enabled: Boolean) {
-        speechDucking = enabled
-        applyVolume()
+        if (enabled) pauseForSpeech() else resumeAfterSpeech()
     }
 
     fun setMicDucking(enabled: Boolean) {
@@ -227,12 +250,10 @@ internal class LocalMp3Player(
     }
 
     private fun applyVolume() {
-        val factor = when {
-            micDucking -> 0.06f
-            speechDucking -> 0.18f
-            else -> 1f
-        }
-        val level = (volume / 100f) * factor
+        // Reserve 17% headroom below max so TTS voice at voiceVolumeGain is always 17% louder than music
+        val musicBase = (volume / 100f) / VOICE_VOLUME_MULTIPLIER
+        val factor = if (micDucking) 0.06f else 1f
+        val level = (musicBase * factor).coerceIn(0f, 1f)
         if (ready) runCatching { player?.setVolume(level, level) }
     }
 
@@ -258,6 +279,7 @@ internal class LocalMp3Player(
     }
 
     fun play() {
+        pausedForSpeech = false
         if (library.isEmpty() || playWhenReady) return
         val current = player
         if (current == null) {
@@ -289,14 +311,19 @@ internal class LocalMp3Player(
     }
 
     fun pauseForBackground(releaseDecoder: Boolean = false) {
+        val wasPlaying = playWhenReady || pausedForSpeech
+        pausedForSpeech = false
+        speechDucking = false
         if (releaseDecoder && player != null) {
+            playWhenReady = wasPlaying
             checkpointPlayback()
             restored = false
             releasePlayer()
             notifyChanged()
             return
         }
-        if (playWhenReady) {
+        if (wasPlaying) {
+            playWhenReady = true
             checkpointPlayback()
             restored = false
         }
@@ -304,6 +331,7 @@ internal class LocalMp3Player(
     }
 
     fun pause(save: Boolean = true) {
+        pausedForSpeech = false
         playWhenReady = false
         if (ready) runCatching { player?.pause() }
         if (save) checkpointPlayback()
@@ -422,6 +450,7 @@ internal class LocalMp3Player(
         runCatching { equalizer?.release() }
         equalizer = null
         eqFailed = false
+        pausedForSpeech = false
         playWhenReady = false
         ready = false
         runCatching { player?.release() }
@@ -437,5 +466,6 @@ internal class LocalMp3Player(
 
     private companion object {
         const val UNTAGGED = "Sin género"
+        const val VOICE_VOLUME_MULTIPLIER = 1.17f
     }
 }

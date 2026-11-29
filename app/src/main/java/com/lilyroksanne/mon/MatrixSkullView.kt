@@ -58,19 +58,19 @@ class MatrixSkullView @JvmOverloads constructor(
     private val paintText = Paint().apply {
         typeface = Typeface.MONOSPACE
         isAntiAlias = false
-        textSize = 26f
+        textSize = 32f
     }
 
     private val paintSkull = Paint().apply {
         typeface = Typeface.MONOSPACE
         isAntiAlias = false
-        textSize = 26f
+        textSize = 32f
     }
 
     private val paintGlitch = Paint().apply {
         typeface = Typeface.MONOSPACE
         isAntiAlias = false
-        textSize = 26f
+        textSize = 32f
         color = Color.WHITE
     }
 
@@ -85,7 +85,6 @@ class MatrixSkullView @JvmOverloads constructor(
     private var gridRows = 0
     @Volatile
     private var gridCols = 0
-    private var cachedCharWidth = 15f
     private var cachedCharHeight = 31.2f
     private var currentFrameIndex = 0
 
@@ -157,6 +156,15 @@ class MatrixSkullView @JvmOverloads constructor(
         paintSkull.alpha = skullAlpha
     }
 
+    fun setCharacterSizePx(size: Float) {
+        if (paintText.textSize == size) return
+        grayMapsList = emptyList()
+        paintText.textSize = size
+        paintSkull.textSize = size
+        paintGlitch.textSize = size
+        scheduleAsyncBuild(width, height)
+    }
+
     fun setImageFrames(resIds: List<Int>) {
         frameResIds = resIds.toList()
         grayMapsList = emptyList()
@@ -176,9 +184,6 @@ class MatrixSkullView @JvmOverloads constructor(
         val targetCols = (w / charW).toInt().coerceIn(1, 90)
         val targetRows = (h / charH).toInt().coerceIn(1, 60)
 
-        cachedCharWidth = charW
-        cachedCharHeight = charH
-
         buildJob?.cancel()
         buildJob = buildScope.launch {
             val cacheByResId = HashMap<Int, ByteArray>()
@@ -196,6 +201,7 @@ class MatrixSkullView @JvmOverloads constructor(
                 result.add(grayMap)
             }
             withContext(Dispatchers.Main) {
+                cachedCharHeight = charH
                 gridCols = targetCols
                 gridRows = targetRows
                 if (matrixRowBuf.size != targetCols) {

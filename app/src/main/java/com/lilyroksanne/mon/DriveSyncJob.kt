@@ -30,9 +30,11 @@ internal class DriveSyncJob : JobService() {
             return false
         }
         running[params.jobId] = CoroutineScope(Dispatchers.Main).launch {
-            val complete = withContext(Dispatchers.IO) { MusicDownloads(applicationContext, network).sync() }
+            val complete = withContext(Dispatchers.IO) {
+                AutomaticWork.tryRun(applicationContext) { MusicDownloads(applicationContext, network).sync() }
+            }
             running.remove(params.jobId)
-            jobFinished(params, !complete)
+            jobFinished(params, complete != true)
         }
         return true
     }
@@ -58,7 +60,7 @@ internal class DriveSyncJob : JobService() {
         private val startupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private var activeSyncJob: Job? = null
         private var networkCallback: ConnectivityManager.NetworkCallback? = null
-        private var lastAutoSyncAttemptMs = 0L
+        @Volatile private var lastAutoSyncAttemptMs = 0L
 
         fun schedule(context: Context) = start(context)
 
@@ -81,25 +83,40 @@ internal class DriveSyncJob : JobService() {
             val network = availableNetwork(app)
             if (network == null) {
                 DriveSyncStatus.waiting("Sin red disponible todavía. Se descargará al conectar Wi-Fi/datos.")
-                if (scheduler.getPendingJob(DEFERRED_JOB) == null) {
-                    runCatching {
-                        scheduler.schedule(
-                            JobInfo.Builder(DEFERRED_JOB, component)
-                                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                                .setPersisted(true)
-                                .build()
-                        )
-                    }
-                }
+                scheduleDeferred(app)
                 return
             }
+            launchSync(app, network, force)
+        }
 
+        @Synchronized
+        private fun launchSync(app: Context, network: Network, requested: Boolean = false) {
             if (activeSyncJob?.isActive == true) return
-            if (!force && System.currentTimeMillis() - lastAutoSyncAttemptMs < 10_000L) return
+            val now = System.currentTimeMillis()
+            if (!requested && now - lastAutoSyncAttemptMs < 10_000L) return
 
-            lastAutoSyncAttemptMs = System.currentTimeMillis()
+            lastAutoSyncAttemptMs = now
             activeSyncJob = startupScope.launch {
-                MusicDownloads(app, network).sync()
+                if (requested) {
+                    AutomaticWork.runRequested { MusicDownloads(app, network).sync() }
+                } else {
+                    val complete = AutomaticWork.tryRun(app) { MusicDownloads(app, network).sync() }
+                    if (complete == null) scheduleDeferred(app, delayMs = 30_000L)
+                }
+            }
+        }
+
+        private fun scheduleDeferred(app: Context, delayMs: Long = 0L) {
+            val scheduler = app.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
+            if (scheduler.getPendingJob(DEFERRED_JOB) != null) return
+            runCatching {
+                scheduler.schedule(
+                    JobInfo.Builder(DEFERRED_JOB, ComponentName(app, DriveSyncJob::class.java))
+                        .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                        .setPersisted(true)
+                        .apply { if (delayMs > 0) setMinimumLatency(delayMs) }
+                        .build()
+                )
             }
         }
 
@@ -118,13 +135,7 @@ internal class DriveSyncJob : JobService() {
                         currentPhase == DriveSyncStatus.Phase.ERROR ||
                         currentPhase == DriveSyncStatus.Phase.IDLE ||
                         (now - lastAutoSyncAttemptMs) >= AUTO_RECONNECT_COOLDOWN_MS
-                    if (shouldSync && activeSyncJob?.isActive != true) {
-                        MonLogger.i("DriveSyncJob", "Red detectada; iniciando búsqueda en Drive.")
-                        lastAutoSyncAttemptMs = now
-                        activeSyncJob = startupScope.launch {
-                            MusicDownloads(app, network).sync()
-                        }
-                    }
+                    if (shouldSync) launchSync(app, network)
                 }
             }
             runCatching {

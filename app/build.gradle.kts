@@ -20,8 +20,8 @@ android {
         applicationId = "com.lilyroksanne.mon"
         minSdk = 27
         targetSdk = 37
-        versionCode = 15
-        versionName = "2.11.4"
+        versionCode = 16
+        versionName = "2.11.5"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         

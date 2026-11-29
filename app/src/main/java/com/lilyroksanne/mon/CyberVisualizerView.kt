@@ -14,15 +14,10 @@ import androidx.core.content.ContextCompat
 import kotlin.math.abs
 import kotlin.math.sin
 
-/**
- * Ultra-lightweight austere cyberpunk frequency spectrum view for low-RAM CarPlay stereos.
- * - 12 bold bars drawn with at most 2-3 solid rects per bar (~24 draw calls total, zero allocations).
- * - ~10 FPS refresh rate (100ms) with fast integer FFT magnitude (no sqrt/log per bin).
- * - Automatically pauses completely when audio is paused or screen is hidden.
- */
-internal class CyberVisualizerView(context: Context) : View(context) {
+/** Renders a compact frequency spectrum only while playback or its decay is visible. */
+internal class CyberVisualizerView(context: Context, private val limitedMemory: Boolean) : View(context) {
 
-    private val barCount = 12
+    private val barCount = if (limitedMemory) 8 else 12
     private val levels = FloatArray(barCount)
     private val targets = FloatArray(barCount)
     private val peaks = FloatArray(barCount)
@@ -48,7 +43,7 @@ internal class CyberVisualizerView(context: Context) : View(context) {
     private var phase = 0f
 
     private val handler = Handler(Looper.getMainLooper())
-    var frameDelayMs = 100L
+    private val frameDelayMs = if (limitedMemory) 225L else 100L
 
     private val tickRunnable = object : Runnable {
         override fun run() {
@@ -57,7 +52,7 @@ internal class CyberVisualizerView(context: Context) : View(context) {
                 return
             }
             var stillMoving = false
-            phase += 0.34f
+            if (isPlaying && !hasRealFft) phase += 0.34f
 
             for (i in 0 until barCount) {
                 val target = if (isPlaying) {
@@ -81,7 +76,7 @@ internal class CyberVisualizerView(context: Context) : View(context) {
                 }
                 levels[i] = next
 
-                peaks[i] = if (next >= peaks[i]) next else (peaks[i] - 0.05f).coerceAtLeast(0f)
+                if (!limitedMemory) peaks[i] = maxOf(next, peaks[i] - 0.05f)
                 if (next > 0.02f || peaks[i] > 0.02f) stillMoving = true
             }
 
@@ -100,13 +95,14 @@ internal class CyberVisualizerView(context: Context) : View(context) {
         this.audioSessionId = audioSessionId
 
         if (isVisibleActive && playing && audioSessionId > 0) {
-            if (attachedSessionId != audioSessionId || visualizer == null) {
+            if (attachedSessionId != audioSessionId || (stateChanged && visualizer == null)) {
                 attachVisualizer(audioSessionId)
             } else {
-                runCatching { visualizer?.enabled = true }
+                runCatching { if (visualizer?.enabled == false) visualizer?.enabled = true }
             }
         } else {
-            runCatching { visualizer?.enabled = false }
+            if (limitedMemory) releaseVisualizer()
+            else runCatching { if (visualizer?.enabled == true) visualizer?.enabled = false }
             if (!playing) {
                 hasRealFft = false
                 targets.fill(0f)
@@ -132,14 +128,16 @@ internal class CyberVisualizerView(context: Context) : View(context) {
 
         try {
             val range = Visualizer.getCaptureSizeRange()
-            val captureSize = range[0].coerceAtLeast(128)
-            val vis = Visualizer(sessionId).apply {
+            val captureSize = (if (limitedMemory) range[0] else 128).coerceIn(range[0], range[1])
+            val vis = Visualizer(sessionId)
+            visualizer = vis
+            vis.apply {
                 this.captureSize = captureSize
                 setDataCaptureListener(
                     object : Visualizer.OnDataCaptureListener {
                         override fun onWaveFormDataCapture(v: Visualizer?, waveform: ByteArray?, samplingRate: Int) {}
                         override fun onFftDataCapture(v: Visualizer?, fft: ByteArray?, samplingRate: Int) {
-                            if (fft == null || fft.size < 4 || !isPlaying) return
+                            if (v !== visualizer || fft == null || fft.size < 4 || !isPlaying || !isVisibleActive) return
                             processFftFast(fft)
                         }
                     },
@@ -149,11 +147,10 @@ internal class CyberVisualizerView(context: Context) : View(context) {
                 )
                 enabled = true
             }
-            visualizer = vis
-            hasRealFft = true
+
         } catch (_: Exception) {
             releaseVisualizer()
-            hasRealFft = false
+            attachedSessionId = sessionId
         }
     }
 
@@ -229,7 +226,9 @@ internal class CyberVisualizerView(context: Context) : View(context) {
                 canvas.drawRect(left, baseBottom - baseLineH, right, baseBottom, paintBase)
             } else {
                 val top = baseBottom - level * innerH
-                if (top < highThresholdY) {
+                if (limitedMemory) {
+                    canvas.drawRect(left, top, right, baseBottom, if (top < highThresholdY) paintHigh else paintLow)
+                } else if (top < highThresholdY) {
                     canvas.drawRect(left, highThresholdY, right, baseBottom, paintLow)
                     canvas.drawRect(left, top, right, highThresholdY, paintHigh)
                 } else {
