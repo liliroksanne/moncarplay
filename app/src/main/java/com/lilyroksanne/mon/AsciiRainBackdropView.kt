@@ -40,7 +40,16 @@ class AsciiRainBackdropView(context: Context) : View(context) {
     private var isDark = false
     private var playing = false
     private var tempoFactor = 1.0f
+    private var weatherRain = false
+    private var weatherNight = false
+    private var lightningUntilMs = 0L
     private var lastFrameNs = 0L
+
+    fun setWeatherMode(rain: Boolean, night: Boolean) {
+        weatherRain = rain
+        weatherNight = night
+        invalidate()
+    }
 
     @Volatile
     private var fullGrids: List<Array<IntArray>> = emptyList()
@@ -287,13 +296,16 @@ class AsciiRainBackdropView(context: Context) : View(context) {
         val showVinylScene = hasAlbum && (sceneStep % 2 == 1)
 
         if (showFullScreenScene) {
-            // Escena A: Foto del Ã¡lbum/artista en ASCII cubriendo TODA la pantalla (generÃ¡ndose poco a poco)
+            // Escena A: Foto del álbum/artista en ASCII cubriendo TODA la pantalla vertical/horizontal sin dejar bordes vacíos
             val grid = fGrids[activePhotoIdx % fGrids.size]
             val elapsed = (nowMs - coverRevealStartMs).coerceAtLeast(0L)
             val revealRows = ((elapsed / 1800f).coerceIn(0f, 1f) * fullRows).toInt()
             val cellH = h / fullRows.toFloat()
-            paintFull.textSize = (cellH / 1.12f).coerceIn(9f, 28f)
-            val fAlpha = if (isDark) 95 else 72
+            paintFull.textSize = (cellH / 1.08f).coerceIn(9f, 32f)
+            paintFull.textScaleX = 1f
+            val baseCharW = paintFull.measureText("W").coerceAtLeast(1f)
+            paintFull.textScaleX = (w / (fullCols * baseCharW)).coerceIn(0.75f, 1.85f)
+            val fAlpha = if (isDark) 98 else 76
             paintFull.color = Color.argb(fAlpha, Color.red(magentaTint), Color.green(magentaTint), Color.blue(magentaTint))
 
             val rampLen = asciiRamp.length
@@ -389,10 +401,28 @@ class AsciiRainBackdropView(context: Context) : View(context) {
                 canvas.drawText(ch, d.x, d.y, paint)
 
                 d.y += d.speed * tempoFactor * dt
+                if (weatherRain) d.x += d.speed * 0.25f * dt
                 if (d.y > h + 24f) {
                     d.y = -12f
+                    d.x = rng.nextFloat() * w
                     d.glyphIdx = rng.nextInt(glyphs.size)
                 }
+            }
+        }
+        if (weatherRain) {
+            if (nowMs > lightningUntilMs && rng.nextFloat() < 0.0028f) {
+                lightningUntilMs = nowMs + 110L
+            }
+            if (nowMs <= lightningUntilMs) {
+                canvas.drawColor(Color.argb(34, 210, 235, 255))
+            }
+            val rainTint = if (weatherNight || isDark) Color.argb(72, 95, 210, 255) else Color.argb(55, 20, 115, 205)
+            paint.color = rainTint
+            val count = 18
+            for (i in 0 until count) {
+                val rx = rng.nextFloat() * w
+                val ry = rng.nextFloat() * h
+                canvas.drawText(if (i % 2 == 0) "/" else "|", rx, ry, paint)
             }
         }
         postInvalidateOnAnimation()

@@ -7,6 +7,7 @@ import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.audiofx.Equalizer
+import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
@@ -42,6 +43,7 @@ internal class LocalMp3Player(
     private var index = 0
     private var player: MediaPlayer? = null
     private var equalizer: Equalizer? = null
+    private var loudnessEnhancer: LoudnessEnhancer? = null
     var eqPreset = MusicEqPreset.entries.firstOrNull { it.name == state.get("eqPreset") }
         ?: MusicEqPreset.FLAT
         private set
@@ -218,6 +220,14 @@ internal class LocalMp3Player(
         volume = value.coerceIn(0, 100)
         state.put("volume", volume.toString())
         applyVolume()
+        runCatching {
+            val maxIdx = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            if (maxIdx > 0) {
+                val targetIdx = kotlin.math.round((volume / 100f) * maxIdx).toInt().coerceIn(0, maxIdx)
+                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetIdx, 0)
+            }
+        }
+        notifyChanged()
     }
 
     fun pauseForSpeech() {
@@ -250,11 +260,41 @@ internal class LocalMp3Player(
     }
 
     private fun applyVolume() {
-        // Reserve 17% headroom below max so TTS voice at voiceVolumeGain is always 17% louder than music
-        val musicBase = (volume / 100f) / VOICE_VOLUME_MULTIPLIER
+        // Curva perceptual cuadrática + atenuación DSP (Equalizer/LoudnessEnhancer) para estéreos CarPlay que ignoran STREAM_MUSIC
+        val norm = (volume / 100f).coerceIn(0f, 1f)
+        val musicBase = (norm * norm) / VOICE_VOLUME_MULTIPLIER
         val factor = if (micDucking) 0.18f else 1f
-        val level = (musicBase * factor).coerceIn(0f, 1f)
-        if (ready) runCatching { player?.setVolume(level, level) }
+        val level = if (volume <= 0) 0f else (musicBase * factor).coerceIn(0f, 1f)
+        if (ready) {
+            runCatching { player?.setVolume(level, level) }
+            applyDspVolumeAttenuation(if (micDucking) norm * 0.35f else norm)
+        }
+    }
+
+    private fun applyDspVolumeAttenuation(norm: Float) {
+        if (!ready || audioSessionId == 0) return
+        val attenMb = ((norm.coerceIn(0f, 1f) - 1f) * 2000f).toInt()
+        runCatching {
+            val le = loudnessEnhancer ?: LoudnessEnhancer(audioSessionId).also { loudnessEnhancer = it }
+            le.setTargetGain(attenMb)
+            le.enabled = attenMb < -30
+        }
+        // Si el EQ está activo o necesitamos atenuar por hardware DSP cuando el estéreo ignora setVolume
+        if (norm < 0.98f || equalizer != null) {
+            runCatching {
+                val eq = equalizer ?: Equalizer(0, audioSessionId).also { equalizer = it }
+                val range = eq.bandLevelRange
+                val minMb = range[0].toInt()
+                val maxMb = range[1].toInt()
+                eqPreset.applyTo(eq)
+                val bandOffset = ((norm.coerceIn(0f, 1f) - 1f) * 1500f).toInt()
+                for (b in 0 until eq.numberOfBands.toInt()) {
+                    val cur = eq.getBandLevel(b.toShort()).toInt()
+                    eq.setBandLevel(b.toShort(), (cur + bandOffset).coerceIn(minMb, maxMb).toShort())
+                }
+                eq.enabled = true
+            }
+        }
     }
 
     fun toggleShuffle() {
@@ -421,6 +461,7 @@ internal class LocalMp3Player(
         error = null
         try {
             current.start()
+            applyVolume()
         } catch (_: IllegalStateException) {
             reportError("No pude reproducir este MP3.")
         }
@@ -449,6 +490,8 @@ internal class LocalMp3Player(
     private fun releasePlayer() {
         runCatching { equalizer?.release() }
         equalizer = null
+        runCatching { loudnessEnhancer?.release() }
+        loudnessEnhancer = null
         eqFailed = false
         pausedForSpeech = false
         playWhenReady = false

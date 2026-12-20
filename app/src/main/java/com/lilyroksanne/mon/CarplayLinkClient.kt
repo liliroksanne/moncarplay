@@ -45,7 +45,17 @@ internal class CarplayLinkClient(
     private val onAvatarVisible: (Boolean) -> Unit = {},
     private val onLocalAudioEnergy: (Float) -> Unit = {},
     private val onRemoteMischief: (effect: String, text: String?) -> Unit = { _, _ -> },
-    private val onAllowedDances: (Set<String>) -> Unit = {}
+    private val onAllowedDances: (Set<String>) -> Unit = {},
+    private val onObdAura: (rpm: Int, speedKmh: Int, coolantC: Int) -> Unit = { _, _, _ -> },
+    private val onWeatherMode: (isRain: Boolean, isNight: Boolean) -> Unit = { _, _ -> },
+    private val onPingPongText: (String) -> Unit = {},
+    private val onNoteFly: () -> Unit = {},
+    private val onCloneAvatar: (Int) -> Unit = {},
+    private val onCloneGuess: (Int) -> Unit = {},
+    private val onDbzAura: (Boolean, Int) -> Unit = { _, _ -> },
+    private val onAvatarHexColor: (String) -> Unit = {},
+    private val onAsciiShape: (String, Boolean, String) -> Unit = { _, _, _ -> },
+    private val onUiColorShift: (String, Long) -> Unit = { _, _ -> }
 ) {
     companion object {
         const val PORT = 8790
@@ -431,6 +441,73 @@ internal class CarplayLinkClient(
                 val csv = line.substringAfter("DANCES|")
                 val set = csv.split(",").map { it.trim() }.filter { it.isNotBlank() }.toSet()
                 mainHandler.post { onAllowedDances(set) }
+            }
+            line.startsWith("OBD_AURA|") -> {
+                val parts = line.split("|")
+                val r = parts.getOrNull(1)?.toIntOrNull() ?: 0
+                val s = parts.getOrNull(2)?.toIntOrNull() ?: 0
+                val c = parts.getOrNull(3)?.toIntOrNull() ?: 0
+                mainHandler.post { onObdAura(r, s, c) }
+            }
+            line.startsWith("WEATHER|") -> {
+                val parts = line.split("|")
+                val rain = parts.getOrNull(1) == "1"
+                val night = parts.getOrNull(2) == "1"
+                mainHandler.post { onWeatherMode(rain, night) }
+            }
+            line.startsWith("PINGPONG|") -> {
+                val txt = line.substringAfter("PINGPONG|").trim()
+                if (txt.isNotEmpty()) mainHandler.post { onPingPongText(txt) }
+            }
+            line == "NOTE_FLY" -> {
+                mainHandler.post { onNoteFly() }
+            }
+            line.startsWith("CLONE_AVATAR|") -> {
+                val n = line.substringAfter("CLONE_AVATAR|").toIntOrNull() ?: 4
+                mainHandler.post { onCloneAvatar(n) }
+            }
+            line.startsWith("CLONE_GUESS|") -> {
+                val n = line.substringAfter("CLONE_GUESS|").toIntOrNull() ?: 5
+                mainHandler.post { onCloneGuess(n) }
+            }
+            line.startsWith("DBZ_AURA|") -> {
+                val parts = line.split("|")
+                val on = parts.getOrNull(1) == "1"
+                val lvl = parts.getOrNull(2)?.toIntOrNull() ?: 1
+                mainHandler.post { onDbzAura(on, lvl) }
+            }
+            line.startsWith("AVATAR_COLOR|") -> {
+                val hex = line.substringAfter("AVATAR_COLOR|").trim()
+                if (hex.isNotEmpty()) mainHandler.post { onAvatarHexColor(hex) }
+            }
+            line.startsWith("SHAPE|") -> {
+                val parts = line.split("|", limit = 4)
+                val key = parts.getOrNull(1).orEmpty()
+                val throwOut = parts.getOrNull(2) == "1"
+                val b64 = parts.getOrNull(3).orEmpty()
+                val prefs = context.getSharedPreferences("mon_shapes", Context.MODE_PRIVATE)
+                val grid = if (b64.isNotBlank()) {
+                    val decoded = runCatching {
+                        String(Base64.decode(b64, Base64.DEFAULT), Charsets.UTF_8)
+                    }.getOrDefault("")
+                    if (decoded.isNotEmpty() && key.isNotEmpty()) {
+                        prefs.edit().putString(key, decoded).apply()
+                    }
+                    decoded
+                } else {
+                    prefs.getString(key, "") ?: ""
+                }
+                if (grid.isNotEmpty()) {
+                    mainHandler.post { onAsciiShape(key, throwOut, grid) }
+                }
+            }
+            line.startsWith("UI_COLOR|") -> {
+                val parts = line.split("|")
+                val hex = parts.getOrNull(1)?.trim().orEmpty()
+                val dur = parts.getOrNull(2)?.toLongOrNull()?.coerceIn(1000L, 120_000L) ?: 35_000L
+                if (hex.isNotEmpty()) {
+                    mainHandler.post { onUiColorShift(hex, dur) }
+                }
             }
         }
     }

@@ -763,7 +763,7 @@ internal class Mp3Panel(
     }
 
     fun setHldTheme(isDark: Boolean) {
-        val bg = Color.parseColor(if (isDark) "#D00D0A1A" else "#D8F2EFFA")
+        val bg = Color.parseColor(if (isDark) "#580D0A1A" else "#68F2EFFA")
         val card = Color.parseColor(if (isDark) "#141028" else "#FFFFFF")
         val border = Color.parseColor(if (isDark) "#2C244F" else "#CFC6E6")
         val text = Color.parseColor(if (isDark) "#F0EDFF" else "#19142C")

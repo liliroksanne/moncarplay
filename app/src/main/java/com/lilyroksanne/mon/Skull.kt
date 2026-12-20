@@ -112,6 +112,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     private lateinit var etUserInput: EditText
     private lateinit var bottomWrapper: LinearLayout
     private lateinit var tvLastMessages: TextView
+    private lateinit var fallingDialogueView: FallingDialogueView
     private lateinit var ttsSwitch: Switch
     private lateinit var micButton: Button
     private var carplayLink: CarplayLinkClient? = null
@@ -609,6 +610,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         bottomWrapper.addView(tvLastMessages)
         bottomWrapper.addView(topControlsScroll)
+        inputContainer.visibility = View.GONE
         bottomWrapper.addView(inputContainer)
 
         HardwareKeyboardHelper.setupHardwareKeyboard(
@@ -617,8 +619,15 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             forceDisableSoftKeyboard = false
         )
 
+        fallingDialogueView = FallingDialogueView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
         rootLayout.addView(matrixView)
         rootLayout.addView(dialogueBox)
+        rootLayout.addView(fallingDialogueView)
         rootLayout.addView(bottomWrapper)
 
         fun applyResponsiveGeometry(totalW: Int, totalH: Int) {
@@ -1798,6 +1807,64 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             },
             onRemoteMischief = { effect, text ->
                 triggerCarplayMischief(effect, text)
+            },
+            onObdAura = { rpm, speed, coolant ->
+                if (::matrixView.isInitialized) {
+                    matrixView.setObdAura(rpm, speed, coolant)
+                }
+            },
+            onWeatherMode = { rain, night ->
+                if (::asciiBackdrop.isInitialized) {
+                    asciiBackdrop.setWeatherMode(rain, night)
+                }
+            },
+            onPingPongText = { txt ->
+                if (::fallingDialogueView.isInitialized) {
+                    fallingDialogueView.setDarkMode(isHldDark)
+                    fallingDialogueView.bringToFront()
+                    fallingDialogueView.showPingPongFromScanner("ping-pong <- cel", txt)
+                }
+            },
+            onNoteFly = {
+                if (::matrixView.isInitialized) {
+                    matrixView.animate().translationX(24f).setDuration(130L).withEndAction {
+                        matrixView.animate().translationX(0f).setDuration(220L).start()
+                    }.start()
+                }
+            },
+            onCloneAvatar = { count ->
+                if (::matrixView.isInitialized) {
+                    matrixView.spawnClones(count)
+                }
+            },
+            onCloneGuess = { count ->
+                if (::matrixView.isInitialized) {
+                    matrixView.replayMaterialize()
+                    matrixView.spawnClones(count, 9_500L)
+                }
+                if (::fallingDialogueView.isInitialized) {
+                    fallingDialogueView.setDarkMode(isHldDark)
+                    fallingDialogueView.bringToFront()
+                    fallingDialogueView.showPingPongFromScanner("clones", "¡Adivina quién de todas soy la verdadera, Lily!")
+                }
+            },
+            onDbzAura = { on, lvl ->
+                if (::matrixView.isInitialized) {
+                    matrixView.setDragonBallAura(on, lvl)
+                }
+            },
+            onAvatarHexColor = { hex ->
+                if (::matrixView.isInitialized) {
+                    matrixView.setCustomHexColor(hex)
+                }
+            },
+            onAsciiShape = { _, throwOut, grid ->
+                if (::matrixView.isInitialized) {
+                    matrixView.launchAsciiShape(grid, throwOut)
+                }
+            },
+            onUiColorShift = { hex, durMs ->
+                applyTemporaryHldColorShift(hex, durMs)
             }
         )
         carplayLink = link
@@ -1817,6 +1884,56 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         link.start()
     }
 
+    private var uiColorRestoreRunnable: Runnable? = null
+
+    private fun applyTemporaryHldColorShift(hex: String, durationMs: Long) {
+        val accent = runCatching {
+            Color.parseColor(if (hex.startsWith("#")) hex else "#$hex")
+        }.getOrNull() ?: return
+        val baseBg = Color.parseColor(if (isHldDark) "#0D0A1A" else "#F2EFFA")
+        val cardBase = Color.parseColor(if (isHldDark) "#141028" else "#FFFFFF")
+        val blendedBg = Color.rgb(
+            ((Color.red(baseBg) * 4 + Color.red(accent)) / 5),
+            ((Color.green(baseBg) * 4 + Color.green(accent)) / 5),
+            ((Color.blue(baseBg) * 4 + Color.blue(accent)) / 5)
+        )
+        if (::screenContainer.isInitialized) screenContainer.setBackgroundColor(blendedBg)
+        val d = resources.displayMetrics.density
+        for (b in topBarButtons) {
+            b.background = GradientDrawable().apply {
+                setColor(cardBase)
+                setStroke((2f * d).toInt().coerceAtLeast(2), accent)
+                cornerRadius = 0f
+            }
+            b.setTextColor(accent)
+        }
+        if (::linkStatusPill.isInitialized) {
+            linkStatusPill.background = GradientDrawable().apply {
+                setColor(cardBase)
+                setStroke((2f * d).toInt().coerceAtLeast(2), accent)
+                cornerRadius = 0f
+            }
+            linkStatusPill.setTextColor(accent)
+        }
+        if (::musicPanel.isInitialized) {
+            musicPanel.background = GradientDrawable().apply {
+                setColor(Color.argb(180, Color.red(cardBase), Color.green(cardBase), Color.blue(cardBase)))
+                setStroke((2f * d).toInt().coerceAtLeast(2), accent)
+                cornerRadius = 0f
+            }
+        }
+        uiColorRestoreRunnable?.let { uiHandler.removeCallbacks(it) }
+        val r = Runnable {
+            if (::dashboard.isInitialized) {
+                val rf = dashboard.getChildAt(if (isWideLayout) 1 else 0) as? FrameLayout
+                if (rf != null) applyHldTheme(rf)
+            }
+            if (::musicPanel.isInitialized) musicPanel.background = null
+        }
+        uiColorRestoreRunnable = r
+        uiHandler.postDelayed(r, durationMs.coerceIn(1000L, 120_000L))
+    }
+
     private fun applyHldTheme(rootLayout: FrameLayout) {
         val bg = Color.parseColor(if (isHldDark) "#0D0A1A" else "#F2EFFA")
         val card = Color.parseColor(if (isHldDark) "#141028" else "#FFFFFF")
@@ -1824,6 +1941,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         val text = Color.parseColor(if (isDarkText()) "#F0EDFF" else "#19142C")
         if (::screenContainer.isInitialized) screenContainer.setBackgroundColor(bg)
         if (::asciiBackdrop.isInitialized) asciiBackdrop.setThemeDark(isHldDark)
+        if (::fallingDialogueView.isInitialized) fallingDialogueView.setDarkMode(isHldDark)
         if (::dashboard.isInitialized) dashboard.setBackgroundColor(Color.TRANSPARENT)
         rootLayout.setBackgroundColor(Color.TRANSPARENT)
         if (::matrixView.isInitialized) {
@@ -1878,7 +1996,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             setPadding((16 * d).toInt(), (12 * d).toInt(), (16 * d).toInt(), (8 * d).toInt())
         }
         val lbl = TextView(this).apply {
-            text = "Densidad ASCII: $asciiDensity / 5"
+            text = "Densidad ASCII: $asciiDensity / 10"
             textSize = 14f
         }
         val row = LinearLayout(this).apply {
@@ -1891,16 +2009,16 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 asciiDensity = (asciiDensity - 1).coerceAtLeast(1)
                 viewModel.state.put("ascii_density", asciiDensity.toString())
                 matrixView.setAsciiDensity(asciiDensity)
-                lbl.text = "Densidad ASCII: $asciiDensity / 5"
+                lbl.text = "Densidad ASCII: $asciiDensity / 10"
             }
         }
         val btnMore = Button(this).apply {
             text = "[+]"
             setOnClickListener {
-                asciiDensity = (asciiDensity + 1).coerceAtMost(5)
+                asciiDensity = (asciiDensity + 1).coerceAtMost(10)
                 viewModel.state.put("ascii_density", asciiDensity.toString())
                 matrixView.setAsciiDensity(asciiDensity)
-                lbl.text = "Densidad ASCII: $asciiDensity / 5"
+                lbl.text = "Densidad ASCII: $asciiDensity / 10"
             }
         }
         val btnColor = Button(this).apply {
@@ -1980,17 +2098,22 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 }
                 "CARPLAY_ROLL" -> {
                     if (::musicPanel.isInitialized) {
-                        musicPanel.animate().rotation(360f).setDuration(850L).withEndAction {
-                            musicPanel.rotation = 0f
-                        }.start()
+                        musicPanel.animate().rotation(720f).scaleX(1.12f).scaleY(1.12f)
+                            .setInterpolator(android.view.animation.OvershootInterpolator(1.5f))
+                            .setDuration(920L).withEndAction {
+                                musicPanel.rotation = 0f
+                                musicPanel.animate().scaleX(1f).scaleY(1f).setDuration(220L).start()
+                            }.start()
                     }
                 }
                 "CARPLAY_GRAVITY" -> {
                     if (::musicPanel.isInitialized) {
-                        val drop = (resources.displayMetrics.density * 90f)
-                        musicPanel.animate().translationY(drop).rotation(4f).setDuration(450L).start()
+                        val drop = (resources.displayMetrics.density * 165f)
+                        musicPanel.animate().translationY(drop).rotation(12f)
+                            .setInterpolator(android.view.animation.BounceInterpolator()).setDuration(680L).start()
                         uiHandler.postDelayed({
-                            musicPanel.animate().translationY(0f).rotation(0f).setDuration(600L).start()
+                            musicPanel.animate().translationY(0f).rotation(0f)
+                                .setInterpolator(android.view.animation.OvershootInterpolator(1.5f)).setDuration(600L).start()
                         }, 3200L)
                     }
                 }
@@ -2021,11 +2144,11 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 "CARPLAY_BOUNCE" -> {
                     if (::matrixView.isInitialized) {
                         val d = resources.displayMetrics.density
-                        val ys = floatArrayOf(-34f, 14f, -24f, 8f, -12f, 0f)
+                        val ys = floatArrayOf(-56f, 24f, -42f, 16f, -22f, 0f)
                         ys.forEachIndexed { idx, y ->
                             uiHandler.postDelayed({
-                                matrixView.animate().translationY(y * d).setDuration(180L).start()
-                            }, idx * 200L)
+                                matrixView.animate().translationY(y * d).setDuration(160L).start()
+                            }, idx * 175L)
                         }
                     }
                 }
@@ -2050,10 +2173,79 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 }
                 "CARPLAY_SPIN_AVATAR" -> {
                     if (::matrixView.isInitialized) {
-                        matrixView.animate().rotation(720f).setDuration(1050L).withEndAction {
+                        matrixView.animate().rotation(1080f).setInterpolator(android.view.animation.OvershootInterpolator(1.4f)).setDuration(1050L).withEndAction {
                             matrixView.rotation = 0f
                         }.start()
                     }
+                }
+                "CARPLAY_UI_EXPLODE" -> {
+                    val d = resources.displayMetrics.density
+                    val rng = kotlin.random.Random
+                    val over = android.view.animation.OvershootInterpolator(2.0f)
+                    val views = mutableListOf<View>()
+                    if (::matrixView.isInitialized) views.add(matrixView)
+                    if (::musicPanel.isInitialized) views.add(musicPanel)
+                    views.addAll(topBarButtons)
+                    views.forEach { v ->
+                        v.animate()
+                            .translationX(rng.nextInt(-220, 221) * d)
+                            .translationY(rng.nextInt(-190, 191) * d)
+                            .rotation(rng.nextInt(-280, 281).toFloat())
+                            .scaleX(0.58f).scaleY(0.58f)
+                            .setInterpolator(over)
+                            .setDuration(460L).start()
+                    }
+                    uiHandler.postDelayed({
+                        views.forEach { v ->
+                            v.animate().translationX(0f).translationY(0f).rotation(0f).scaleX(1f).scaleY(1f)
+                                .setInterpolator(android.view.animation.OvershootInterpolator(1.4f)).setDuration(580L).start()
+                        }
+                    }, 3600L)
+                }
+                "CARPLAY_BUTTONS_DROP" -> {
+                    val d = resources.displayMetrics.density
+                    val rng = kotlin.random.Random
+                    val bounce = android.view.animation.BounceInterpolator()
+                    topBarButtons.forEachIndexed { idx, b ->
+                        b.animate().translationY(rng.nextInt(180, 320) * d).rotation(rng.nextInt(-75, 76).toFloat())
+                            .setInterpolator(bounce)
+                            .setStartDelay(idx * 25L).setDuration(540L).start()
+                    }
+                    uiHandler.postDelayed({
+                        topBarButtons.forEach { b ->
+                            b.animate().translationY(0f).rotation(0f)
+                                .setInterpolator(android.view.animation.OvershootInterpolator(1.5f))
+                                .setStartDelay(0L).setDuration(520L).start()
+                        }
+                    }, 3800L)
+                }
+                "CARPLAY_SWAP_PANELS" -> {
+                    val d = resources.displayMetrics.density
+                    val over = android.view.animation.OvershootInterpolator(1.6f)
+                    if (::musicPanel.isInitialized && ::matrixView.isInitialized) {
+                        val dx = 250f * d
+                        musicPanel.animate().translationX(dx).setInterpolator(over).setDuration(460L).start()
+                        matrixView.animate().translationX(-dx).setInterpolator(over).setDuration(460L).start()
+                        uiHandler.postDelayed({
+                            musicPanel.animate().translationX(0f).setInterpolator(over).setDuration(500L).start()
+                            matrixView.animate().translationX(0f).setInterpolator(over).setDuration(500L).start()
+                        }, 4200L)
+                    }
+                }
+                "CARPLAY_VORTEX" -> {
+                    val views = listOfNotNull(
+                        if (::matrixView.isInitialized) matrixView else null,
+                        if (::musicPanel.isInitialized) musicPanel else null
+                    )
+                    views.forEach { v ->
+                        v.animate().rotation(1080f).scaleX(0.15f).scaleY(0.15f).alpha(0.25f).setDuration(780L).start()
+                    }
+                    uiHandler.postDelayed({
+                        views.forEach { v ->
+                            v.animate().rotation(0f).scaleX(1f).scaleY(1f).alpha(1f)
+                                .setInterpolator(android.view.animation.OvershootInterpolator(1.5f)).setDuration(600L).start()
+                        }
+                    }, 2200L)
                 }
             }
         }
@@ -2117,6 +2309,18 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
         addBtn("💫 Giro 720° del Avatar") {
             triggerCarplayMischief("CARPLAY_SPIN_AVATAR", "Doble pirueta!")
+        }
+        addBtn("💥 Explosión Total de UI") {
+            triggerCarplayMischief("CARPLAY_UI_EXPLODE", "Explosión en el CarPlay!")
+        }
+        addBtn("🌧 Caída de Botones") {
+            triggerCarplayMischief("CARPLAY_BUTTONS_DROP", "Se cayeron los botones!")
+        }
+        addBtn("🔀 Intercambiar Paneles") {
+            triggerCarplayMischief("CARPLAY_SWAP_PANELS", "Cambiando paneles de lugar!")
+        }
+        addBtn("🌀 Vórtice Espiral") {
+            triggerCarplayMischief("CARPLAY_VORTEX", "Vórtice en pantalla!")
         }
         addBtn("✨ Re-materializar Avatar") {
             if (::matrixView.isInitialized) matrixView.replayMaterialize()
@@ -2378,13 +2582,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun renderUserMessages() {
         if (!::tvLastMessages.isInitialized) return
-        val filtered = sentMessagesHistory.filter { it.startsWith("lily") }.takeLast(2)
-        if (filtered.isEmpty()) {
-            tvLastMessages.visibility = View.GONE
-        } else {
-            tvLastMessages.visibility = View.VISIBLE
-            tvLastMessages.text = filtered.joinToString("\n", transform = ::formatUserDisplayLine)
-        }
+        tvLastMessages.visibility = View.GONE
     }
 
     private fun addMessageToHistory(msg: String) {

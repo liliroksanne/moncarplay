@@ -101,6 +101,134 @@ class MatrixSkullView @JvmOverloads constructor(
         textSize = 18f
     }
 
+    private val paintAura = Paint().apply {
+        typeface = Typeface.MONOSPACE
+        isAntiAlias = false
+        textSize = 18f
+    }
+
+    private val paintKiStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+
+    private val paintKiGlow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+
+    private var obdRpm: Int = 0
+    private var obdSpeedKmh: Int = 0
+    private var obdCoolantC: Int = 0
+    private var isWarpTurbo: Boolean = false
+    private var isOverheatAura: Boolean = false
+
+    private data class AvatarClone(
+        val clip: AsciiGifClip,
+        val offsetXFrac: Float,
+        val offsetYFrac: Float,
+        val scale: Float,
+        val tintColor: Int,
+        val frameOffset: Int,
+        val speedMul: Float
+    )
+
+    private val clones = mutableListOf<AvatarClone>()
+    private var clonesExpireMs = 0L
+
+    fun spawnClones(
+        count: Int,
+        durationMs: Long = kotlin.random.Random.nextLong(30_000L, 90_000L + 1L)
+    ) {
+        val allClips = AvatarGifData.clips
+        if (allClips.isEmpty()) return
+        clones.clear()
+        val n = count.coerceIn(0, 12)
+        if (n == 0) {
+            clonesExpireMs = 0L
+            invalidate()
+            return
+        }
+        val palette = intArrayOf(
+            Color.parseColor("#FF2A6D"),
+            Color.parseColor("#2DE2E6"),
+            Color.parseColor("#FFD166"),
+            Color.parseColor("#C77DFF")
+        )
+        val rng = kotlin.random.Random
+        for (i in 0 until n) {
+            val c = allClips[rng.nextInt(allClips.size)]
+            val side = if (i % 2 == 0) -1f else 1f
+            val ox = side * (0.14f + rng.nextFloat() * 0.24f)
+            val oy = (rng.nextFloat() * 0.42f - 0.21f)
+            val sc = 0.36f + rng.nextFloat() * 0.46f
+            clones.add(
+                AvatarClone(
+                    clip = c,
+                    offsetXFrac = ox,
+                    offsetYFrac = oy,
+                    scale = sc,
+                    tintColor = palette[i % palette.size],
+                    frameOffset = rng.nextInt(0, c.frames.size.coerceAtLeast(1)),
+                    speedMul = 0.75f + rng.nextFloat() * 0.65f
+                )
+            )
+        }
+        clonesExpireMs = SystemClock.elapsedRealtime() + durationMs
+        invalidate()
+    }
+
+    private var dbzAuraEnabled: Boolean = false
+    private var dbzAuraLevel: Int = 1 // 1=SSJ Gold, 2=SSJ Blue, 3=Ultra Instinct
+    private var dbzAuraExpireMs: Long = 0L
+    private var activeShapeLines: List<String> = emptyList()
+    private var activeShapeStartMs: Long = 0L
+    private var activeShapeThrowOut: Boolean = false
+    private var activeShapeDurationMs: Long = 28_000L
+
+    fun setDragonBallAura(
+        enabled: Boolean,
+        level: Int = 1,
+        durationMs: Long = kotlin.random.Random.nextLong(30_000L, 90_000L + 1L)
+    ) {
+        dbzAuraEnabled = enabled
+        dbzAuraLevel = level.coerceIn(1, 3)
+        dbzAuraExpireMs = if (enabled) SystemClock.elapsedRealtime() + durationMs.coerceIn(3_000L, 120_000L) else 0L
+        invalidate()
+    }
+
+    fun launchAsciiShape(gridText: String, throwOut: Boolean = true, durationMs: Long = 24_000L) {
+        val lines = gridText.replace("\r", "").split('\n').filter { it.isNotEmpty() }
+        if (lines.isEmpty()) return
+        activeShapeLines = lines
+        activeShapeStartMs = SystemClock.elapsedRealtime()
+        activeShapeThrowOut = throwOut
+        activeShapeDurationMs = durationMs.coerceIn(3_600L, 90_000L)
+        invalidate()
+    }
+
+    fun setCustomHexColor(hex: String?) {
+        val clean = hex?.trim().orEmpty()
+        if (clean.isEmpty()) return
+        runCatching {
+            val normalized = if (clean.startsWith("#")) clean else "#$clean"
+            val parsed = Color.parseColor(normalized)
+            skullColor = parsed
+            matrixColor = parsed
+            updatePaints()
+            invalidate()
+        }
+    }
+
+    fun setObdAura(rpm: Int?, speedKmh: Int?, coolantC: Int?) {
+        obdRpm = rpm ?: 0
+        obdSpeedKmh = speedKmh ?: 0
+        obdCoolantC = coolantC ?: 0
+        isWarpTurbo = obdRpm >= 2600 || obdSpeedKmh >= 55
+        isOverheatAura = obdCoolantC >= 87
+        invalidate()
+    }
+
     private var matrixRowBuf = CharArray(0)
     private var ghostRowBuf = CharArray(128)
     private val asciiRamp = " .:-=+*#%@AYys"
@@ -129,6 +257,7 @@ class MatrixSkullView @JvmOverloads constructor(
     }
 
     init {
+        AvatarGifData.init(context)
         updatePaints()
     }
 
@@ -174,10 +303,26 @@ class MatrixSkullView @JvmOverloads constructor(
         invalidate()
     }
 
+    private var freqColorUntilMs: Long = 0L
+    private var freqColorCooldownMs: Long = 0L
+    private var activeFreqColor: Int = 0
+
     fun updateAudioEnergy(energy: Float) {
         audioEnergy = audioEnergy * 0.60f + energy.coerceIn(0f, 1f) * 0.40f
         hasAudioEnergy = true
-        lastAudioEnergyMs = SystemClock.elapsedRealtime()
+        val now = SystemClock.elapsedRealtime()
+        lastAudioEnergyMs = now
+        if (dancePlaying && audioEnergy >= 0.34f && now > freqColorCooldownMs) {
+            val dur = kotlin.random.Random.nextLong(30_000L, 70_000L)
+            freqColorUntilMs = now + dur
+            freqColorCooldownMs = now + dur + 6_000L
+            activeFreqColor = when {
+                audioEnergy >= 0.68f -> Color.parseColor("#FF2A6D")
+                audioEnergy >= 0.52f -> Color.parseColor("#2DE2E6")
+                audioEnergy >= 0.42f -> Color.parseColor("#FFD166")
+                else -> Color.parseColor("#C77DFF")
+            }
+        }
     }
 
     fun setAllowedDances(allowed: Set<String>?) {
@@ -207,7 +352,7 @@ class MatrixSkullView @JvmOverloads constructor(
     }
 
     fun setAsciiDensity(step: Int) {
-        densityStep = step.coerceIn(1, 5)
+        densityStep = step.coerceIn(1, 10)
         invalidate()
     }
 
@@ -281,15 +426,16 @@ class MatrixSkullView @JvmOverloads constructor(
     private fun activeClipsPool(): List<AsciiGifClip> {
         val clips = AvatarGifData.clips
         if (clips.isEmpty()) return emptyList()
+        val talks = clips.filter { it.category == "talk" }
+        val dances = clips.filter { it.category == "dance" }
+        val idles = clips.filter { it.category == "idle" }
         val matched = when {
-            talking -> clips.filter { it.name.contains("talk") }
+            talking -> talks
             dancePlaying -> {
-                val allDances = clips.filter { it.name.contains("dance") }
                 val allowed = allowedDanceNames
                 val filteredDances = if (!allowed.isNullOrEmpty()) {
-                    allDances.filter { it.name in allowed }.ifEmpty { allDances }
-                } else allDances
-                val idles = clips.filter { it.name.contains("idle") }
+                    dances.filter { it.name in allowed }.ifEmpty { dances }
+                } else dances
                 val energyLive = hasAudioEnergy && (SystemClock.elapsedRealtime() - lastAudioEnergyMs < 2500L)
                 when {
                     energyLive && audioEnergy < 0.14f && idles.isNotEmpty() -> idles
@@ -299,7 +445,7 @@ class MatrixSkullView @JvmOverloads constructor(
                     else -> filteredDances
                 }
             }
-            else -> clips.filter { it.name.contains("idle") }
+            else -> idles
         }
         return matched.ifEmpty { clips }
     }
@@ -318,9 +464,9 @@ class MatrixSkullView @JvmOverloads constructor(
         val c = clips.getOrNull(activeClipIdx)
         if (c != null) {
             val valid = when {
-                talking -> c.name.contains("talk") || clips.none { it.name.contains("talk") }
-                dancePlaying -> c.name.contains("dance") || c.name.contains("idle")
-                else -> c.name.contains("idle") || clips.none { it.name.contains("idle") }
+                talking -> c.category == "talk" || clips.none { it.category == "talk" }
+                dancePlaying -> c.category == "dance" || c.category == "idle"
+                else -> c.category == "idle" || clips.none { it.category == "idle" }
             }
             if (valid) return c
         }
@@ -407,13 +553,21 @@ class MatrixSkullView @JvmOverloads constructor(
         }
 
         // Ajuste automÃ¡tico de tamaÃ±o con densidad configurable (1=fino .. 5=menos detalle)
-        val step = densityStep.coerceIn(1, 5)
+        val step = when (densityStep.coerceIn(1, 10)) {
+            1, 2 -> 1
+            3, 4 -> 2
+            5, 6 -> 3
+            7, 8 -> 4
+            9 -> 5
+            else -> 6
+        }
         val effCols = ((clip.cols + step - 1) / step).coerceAtLeast(1)
         val effRows = ((clip.rows + step - 1) / step).coerceAtLeast(1)
 
         val usableH = (height - 26f).coerceAtLeast(40f)
         val cellH = usableH / effRows.toFloat()
-        val charSize = (cellH / 1.15f).coerceIn(6f, 34f)
+        val fontBoost = if (densityStep % 2 == 0) 1.07f else 0.96f
+        val charSize = (cellH / 1.15f * fontBoost).coerceIn(6f, 36f)
         if (paintSkull.textSize != charSize) {
             paintText.textSize = charSize
             paintSkull.textSize = charSize
@@ -453,6 +607,11 @@ class MatrixSkullView @JvmOverloads constructor(
             canvas.scale(smoothZoom, smoothZoom, width * 0.5f, usableH * 0.18f)
         }
 
+        val useFreqPulse = dancePlaying && hasAudioEnergy && currentTime < freqColorUntilMs
+        paintSkull.color = if (useFreqPulse) {
+            if (audioEnergy > 0.76f && ((currentTime / 140L) % 2L == 0L)) Color.parseColor("#2DE2E6") else activeFreqColor
+        } else skullColor
+
         for (ey in 0 until effRows) {
             val srcY = ey * step
             val isRowGlitched = analogInterferenceActive && ey >= glitchBlockStartY && ey < (glitchBlockStartY + glitchBlockHeight)
@@ -466,10 +625,16 @@ class MatrixSkullView @JvmOverloads constructor(
             val isFrontierRain = (matProgress < 1f && rowDistFromFrontier > 0f && rowDistFromFrontier < 4.5f) ||
                 (isDematerializing && kotlin.math.abs(ey - dematCutRow) < 4.5f)
 
-            // Ruido ASCII sutil (el ruido principal de pantalla completa lo lleva el Ã¡lbum ASCII de fondo)
+            // Ruido ASCII sutil + Aura OBD2 (Warp Turbo / Sobrecalentamiento)
+            val auraActive = isOverheatAura || isWarpTurbo
             var hasMatrix = false
             for (ex in 0 until effCols) {
-                val prob = if (isFrontierRain) 0.45f else 0.018f
+                val prob = when {
+                    isFrontierRain -> 0.45f
+                    isOverheatAura -> 0.085f
+                    isWarpTurbo -> 0.065f
+                    else -> 0.018f
+                }
                 if (nextFloat() < prob) {
                     matrixRowBuf[ex] = matrixChars[nextBounded(matrixLen)]
                     hasMatrix = true
@@ -478,7 +643,16 @@ class MatrixSkullView @JvmOverloads constructor(
                 }
             }
             if (hasMatrix) {
-                canvas.drawText(matrixRowBuf, 0, effCols, rowX, posY, paintText)
+                if (auraActive && !isFrontierRain) {
+                    paintAura.textSize = paintText.textSize
+                    paintAura.color = when {
+                        isOverheatAura -> if ((ey + (currentTime / 90L).toInt()) % 2 == 0) Color.parseColor("#FF4500") else Color.parseColor("#FFB000")
+                        else -> if ((ey + (currentTime / 70L).toInt()) % 2 == 0) Color.parseColor("#2DE2E6") else Color.parseColor("#FF2A6D")
+                    }
+                    canvas.drawText(matrixRowBuf, 0, effCols, rowX, posY, paintAura)
+                } else {
+                    canvas.drawText(matrixRowBuf, 0, effCols, rowX, posY, paintText)
+                }
             }
 
             if (rowRevealed && srcY < frameLines.size) {
@@ -550,6 +724,169 @@ class MatrixSkullView @JvmOverloads constructor(
                     }
                     canvas.drawText(bodyRowBuf, 0, effCols, rowX, posY, activePaint)
                 }
+            }
+        }
+        if (clones.isNotEmpty()) {
+            if (currentTime > clonesExpireMs) {
+                clones.clear()
+            } else {
+                for (cl in clones) {
+                    val cStep = (step + 1).coerceAtLeast(2)
+                    val cCols = ((cl.clip.cols + cStep - 1) / cStep).coerceAtLeast(1)
+                    val cRows = ((cl.clip.rows + cStep - 1) / cStep).coerceAtLeast(1)
+                    val fIdx = ((gifFrameIdx * cl.speedMul).toInt() + cl.frameOffset) % cl.clip.frames.size
+                    val cLines = cl.clip.frames[fIdx].split('\n')
+                    val cCellH = usableH / cRows.toFloat()
+                    val cCharSize = (cCellH / 1.15f).coerceIn(5f, 28f)
+                    paintGhost.textSize = cCharSize
+                    paintGhost.color = cl.tintColor
+                    paintGhost.alpha = 185
+                    val cCharW = paintGhost.measureText("W").coerceAtLeast(1f)
+                    val cOrigX = (width - cCols * cCharW) * 0.5f
+                    val cOrigY = ((usableH - cRows * cCellH) * 0.5f).coerceAtLeast(0f)
+                    val buf = CharArray(cCols)
+                    canvas.save()
+                    canvas.translate(cl.offsetXFrac * width, cl.offsetYFrac * usableH)
+                    canvas.scale(cl.scale, cl.scale, width * 0.5f, usableH * 0.5f)
+                    for (ey in 0 until cRows) {
+                        val sy = ey * cStep
+                        if (sy >= cLines.size) break
+                        val ln = cLines[sy]
+                        var any = false
+                        for (ex in 0 until cCols) {
+                            val sx = ex * cStep
+                            val ch = if (sx < ln.length) ln[sx] else ' '
+                            buf[ex] = ch
+                            if (ch != ' ') any = true
+                        }
+                        if (any) {
+                            canvas.drawText(buf, 0, cCols, cOrigX, cOrigY + ey * cCellH + cCellH, paintGhost)
+                        }
+                    }
+                    canvas.restore()
+                }
+            }
+        }
+        if (dbzAuraEnabled && currentTime > dbzAuraExpireMs) {
+            dbzAuraEnabled = false
+        }
+        if (dbzAuraEnabled) {
+            val (cOuter, cInner, cBolt) = when (dbzAuraLevel) {
+                2 -> Triple(Color.parseColor("#2979FF"), Color.parseColor("#00E5FF"), Color.WHITE)
+                3 -> Triple(Color.parseColor("#A855F7"), Color.parseColor("#E0E7FF"), Color.WHITE)
+                else -> Triple(Color.parseColor("#FF8C00"), Color.parseColor("#FFD700"), Color.parseColor("#FFF8B8"))
+            }
+            val cx = width * 0.5f
+            val cy = usableH * 0.52f
+            val pulse = 1.0f + 0.08f * kotlin.math.sin(currentTime * 0.018).toFloat()
+            val rx = (width * 0.28f) * pulse
+            val ry = (usableH * 0.44f) * pulse
+
+            paintKiGlow.color = cOuter
+            paintKiGlow.alpha = 52
+            canvas.drawOval(cx - rx * 1.18f, cy - ry * 1.06f, cx + rx * 1.18f, cy + ry * 1.06f, paintKiGlow)
+            paintKiGlow.color = cInner
+            paintKiGlow.alpha = 44
+            canvas.drawOval(cx - rx * 0.85f, cy - ry * 0.88f, cx + rx * 0.85f, cy + ry * 0.88f, paintKiGlow)
+
+            paintKiStroke.color = cInner
+            paintKiStroke.strokeWidth = 3.2f
+            paintKiStroke.alpha = 185
+            canvas.drawOval(cx - rx, cy - ry, cx + rx, cy + ry, paintKiStroke)
+            val ringExpand = ((currentTime % 700L) / 700f)
+            paintKiStroke.alpha = ((1f - ringExpand) * 210f).toInt().coerceIn(0, 255)
+            paintKiStroke.strokeWidth = 2.6f
+            canvas.drawOval(
+                cx - rx * (0.7f + ringExpand * 0.6f),
+                usableH * 0.84f - 12f * (1f + ringExpand),
+                cx + rx * (0.7f + ringExpand * 0.6f),
+                usableH * 0.96f,
+                paintKiStroke
+            )
+
+            val kiChars = charArrayOf('^', '|', '*', '/', '\\', '#', '▲', '~')
+            paintAura.textSize = (usableH / 16f).coerceIn(14f, 30f)
+            val tick = (currentTime / 45L).toInt()
+            for (k in 0 until 54) {
+                val side = if (k % 2 == 0) -1f else 1f
+                val spread = 0.45f + ((k * 19 + tick * 7) % 55) / 100f
+                val kx = cx + side * rx * spread
+                val rise = ((currentTime * 0.55f + k * 41f) % usableH)
+                val ky = usableH - rise
+                paintAura.color = if (k % 3 == 0) cBolt else if (k % 2 == 0) cInner else cOuter
+                paintAura.alpha = if (ky < usableH * 0.16f) 140 else 240
+                canvas.drawText(kiChars[(k + tick) % kiChars.size].toString(), kx, ky, paintAura)
+            }
+
+            paintKiStroke.color = cBolt
+            paintKiStroke.strokeWidth = 2.8f
+            paintKiStroke.alpha = 230
+            for (b in 0 until 4) {
+                if (((currentTime / 90L + b) % 3L) == 0L) continue
+                val bx = cx + (if (b % 2 == 0) -1f else 1f) * rx * (0.55f + 0.35f * nextFloat())
+                var by = usableH * (0.18f + 0.55f * nextFloat())
+                val path = android.graphics.Path()
+                path.moveTo(bx, by)
+                var curX = bx
+                for (seg in 0 until 4) {
+                    curX += (nextFloat() - 0.5f) * 34f
+                    by += 22f + nextFloat() * 18f
+                    path.lineTo(curX, by)
+                }
+                canvas.drawPath(path, paintKiStroke)
+            }
+        }
+        if (activeShapeLines.isNotEmpty()) {
+            val elapsed = currentTime - activeShapeStartMs
+            if (elapsed > activeShapeDurationMs) {
+                activeShapeLines = emptyList()
+            } else {
+                val p = (elapsed.toFloat() / activeShapeDurationMs.toFloat()).coerceIn(0f, 1f)
+                val sRows = activeShapeLines.size
+                val sCols = activeShapeLines.maxOf { it.length }.coerceAtLeast(1)
+                val sCellH = (usableH * 0.78f) / sRows.toFloat()
+                val sCharSize = (sCellH / 1.06f).coerceIn(9f, 28f)
+                paintAura.textSize = sCharSize
+                val sCharW = paintAura.measureText("W").coerceAtLeast(1f)
+                val sOrigX = (width - sCols * sCharW) * 0.5f
+                val sOrigY = (usableH - sRows * sCellH) * 0.5f
+
+                val beatBoost = if (hasAudioEnergy) audioEnergy * 0.28f else 0f
+                val scaleVal: Float
+                val rotVal: Float
+                val tx: Float
+                val ty: Float
+                val alphaVal: Int
+                if (activeShapeThrowOut && p > 0.34f) {
+                    val tp = ((p - 0.34f) / 0.66f).coerceIn(0f, 1f)
+                    scaleVal = (1.05f + beatBoost) + tp * 1.75f
+                    rotVal = tp * 220f
+                    tx = -width * 0.44f * tp
+                    ty = -usableH * 0.22f * tp
+                    alphaVal = ((1f - tp) * 255f).toInt().coerceIn(0, 255)
+                } else {
+                    val mp = (p / 0.34f).coerceIn(0f, 1f)
+                    scaleVal = (0.55f + mp * 0.50f) + beatBoost
+                    rotVal = (1f - mp) * -22f
+                    tx = 0f
+                    ty = 0f
+                    alphaVal = (mp * 255f).toInt().coerceIn(70, 255)
+                }
+                paintAura.color = when (((currentTime / 95L) % 3L).toInt()) {
+                    0 -> Color.parseColor("#2DE2E6")
+                    1 -> Color.parseColor("#FF2A6D")
+                    else -> Color.parseColor("#FFD166")
+                }
+                paintAura.alpha = alphaVal
+                canvas.save()
+                canvas.translate(tx, ty)
+                canvas.scale(scaleVal, scaleVal, width * 0.5f, usableH * 0.5f)
+                canvas.rotate(rotVal, width * 0.5f, usableH * 0.5f)
+                for (sy in 0 until sRows) {
+                    val ln = activeShapeLines[sy]
+                    canvas.drawText(ln, sOrigX, sOrigY + sy * sCellH + sCellH, paintAura)
+                }
+                canvas.restore()
             }
         }
         canvas.restore()
