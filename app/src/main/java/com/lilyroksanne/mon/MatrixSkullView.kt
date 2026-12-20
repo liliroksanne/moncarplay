@@ -312,16 +312,19 @@ class MatrixSkullView @JvmOverloads constructor(
         hasAudioEnergy = true
         val now = SystemClock.elapsedRealtime()
         lastAudioEnergyMs = now
-        if (dancePlaying && audioEnergy >= 0.34f && now > freqColorCooldownMs) {
-            val dur = kotlin.random.Random.nextLong(30_000L, 70_000L)
+        if (dancePlaying && audioEnergy >= 0.14f && now > freqColorCooldownMs) {
+            val dur = kotlin.random.Random.nextLong(4_500L, 9_500L)
             freqColorUntilMs = now + dur
-            freqColorCooldownMs = now + dur + 6_000L
-            activeFreqColor = when {
-                audioEnergy >= 0.68f -> Color.parseColor("#FF2A6D")
-                audioEnergy >= 0.52f -> Color.parseColor("#2DE2E6")
-                audioEnergy >= 0.42f -> Color.parseColor("#FFD166")
-                else -> Color.parseColor("#C77DFF")
-            }
+            freqColorCooldownMs = now + dur + 4_500L
+            val palette = intArrayOf(
+                Color.parseColor("#FF2A6D"),
+                Color.parseColor("#2DE2E6"),
+                Color.parseColor("#FFD166"),
+                Color.parseColor("#C77DFF"),
+                Color.parseColor("#39E5B6")
+            )
+            val nextCol = palette[kotlin.random.Random.nextInt(palette.size)]
+            activeFreqColor = if (nextCol == activeFreqColor) palette[(palette.indexOf(nextCol) + 1) % palette.size] else nextCol
         }
     }
 
