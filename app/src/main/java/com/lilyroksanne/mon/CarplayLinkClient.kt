@@ -54,6 +54,9 @@ internal class CarplayLinkClient(
     private val onCloneGuess: (Int) -> Unit = {},
     private val onDbzAura: (Boolean, Int) -> Unit = { _, _ -> },
     private val onAvatarHexColor: (String) -> Unit = {},
+    private val onAvatarColorIdx: (Int) -> Unit = {},
+    private val onAvatarDensity: (Int) -> Unit = {},
+    private val onAsciiCharset: (String) -> Unit = {},
     private val onAsciiShape: (String, Boolean, String) -> Unit = { _, _, _ -> },
     private val onUiColorShift: (String, Long) -> Unit = { _, _ -> }
 ) {
@@ -223,7 +226,11 @@ internal class CarplayLinkClient(
                     addLog("Error enlace $host:$PORT -> ${e.message}")
                 } finally {
                     connected = false
-                    mainHandler.post { releaseAudioVisualizer() }
+                    mainHandler.post {
+                        music.setMicDucking(false)
+                        music.setSpeechDucking(false)
+                        releaseAudioVisualizer()
+                    }
                     runCatching { socket?.close() }
                     socket = null
                     writer = null
@@ -243,7 +250,11 @@ internal class CarplayLinkClient(
         if (!running) return
         running = false
         mainHandler.removeCallbacks(posTicker)
-        mainHandler.post { releaseAudioVisualizer() }
+        mainHandler.post {
+            music.setMicDucking(false)
+            music.setSpeechDucking(false)
+            releaseAudioVisualizer()
+        }
         thread(name = "SendBye") {
             runCatching { sendLine("BYE") }
             runCatching { socket?.close() }
@@ -479,6 +490,18 @@ internal class CarplayLinkClient(
             line.startsWith("AVATAR_COLOR|") -> {
                 val hex = line.substringAfter("AVATAR_COLOR|").trim()
                 if (hex.isNotEmpty()) mainHandler.post { onAvatarHexColor(hex) }
+            }
+            line.startsWith("AVATAR_COLOR_IDX|") -> {
+                val idx = line.substringAfter("AVATAR_COLOR_IDX|").trim().toIntOrNull()
+                if (idx != null) mainHandler.post { onAvatarColorIdx(idx.coerceIn(0, 4)) }
+            }
+            line.startsWith("AVATAR_DENSITY|") -> {
+                val dens = line.substringAfter("AVATAR_DENSITY|").trim().toIntOrNull()
+                if (dens != null) mainHandler.post { onAvatarDensity(dens) }
+            }
+            line.startsWith("ASCII_CHARSET|") -> {
+                val cs = line.substringAfter("ASCII_CHARSET|").trim()
+                if (cs.isNotEmpty()) mainHandler.post { onAsciiCharset(cs) }
             }
             line.startsWith("SHAPE|") -> {
                 val parts = line.split("|", limit = 4)

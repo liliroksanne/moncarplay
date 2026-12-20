@@ -32,8 +32,44 @@ class AsciiRainBackdropView(context: Context) : View(context) {
 
     private val idleGlyphs = arrayOf("Â·", ".", ":", "â—†", "+")
     private val musicGlyphs = arrayOf("â™ª", "â™«", "â—†", "0", "1", "*", "+", ":")
-    private val asciiRamp = " .:-=+*#%@AY"
-    private val noiseChars = " .:-=+*#%@01"
+    private var asciiRamp = " .:-=+*#%@AY"
+    private var noiseChars = " .:-=+*#%@01"
+
+    fun setAsciiSymbolPreset(presetOrChars: String) {
+        val clean = presetOrChars.trim()
+        when (clean.uppercase(java.util.Locale.ROOT)) {
+            "CLASSIC", "" -> {
+                asciiRamp = " .:-=+*#%@AY"
+                noiseChars = " .:-=+*#%@01"
+            }
+            "CYBER" -> {
+                asciiRamp = " .░▒▓█╬╠╣║═╔"
+                noiseChars = " ░▒▓█╬╠╣║═01"
+            }
+            "RUNES" -> {
+                asciiRamp = " ·:∴∵ΨΩΔΛΣΦΘ"
+                noiseChars = " ΨΩΔΛΣΦΘΞЖЯ"
+            }
+            "KATANA" -> {
+                asciiRamp = " .･ｰｱｲｳｴｵｶｷｸ"
+                noiseChars = " ｱｲｳｴｵｶｷｸｹｺ01"
+            }
+            "HEARTS" -> {
+                asciiRamp = " ·.∘○✦★✧♣♦♥♠"
+                noiseChars = " ♥♦♣♠★☆✦✧✿"
+            }
+            "BINARY" -> {
+                asciiRamp = " .,:;010101#"
+                noiseChars = " 01010101#@"
+            }
+            else -> {
+                val base = clean.filter { !it.isWhitespace() }.ifEmpty { "@#%*" }
+                asciiRamp = " $base"
+                noiseChars = " $base"
+            }
+        }
+        invalidate()
+    }
     private val drops = mutableListOf<Drop>()
     private val rng = Random(42)
 

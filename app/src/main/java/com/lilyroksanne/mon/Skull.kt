@@ -121,7 +121,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     private lateinit var btnAvatarCtrl: Button
     private lateinit var asciiBackdrop: AsciiRainBackdropView
     private val topBarButtons = mutableListOf<Button>()
-    private var asciiDensity = 2
+    private var asciiDensity = 10
     private var asciiColorIdx = 0
     private var asciiZoomIdx = 0
     private var isHldDark = false
@@ -231,7 +231,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         kotlinx.coroutines.runBlocking { viewModel.state.load() }
         isHldDark = viewModel.state.get("hld_dark")?.toBooleanStrictOrNull() ?: false
-        asciiDensity = viewModel.state.get("ascii_density")?.toIntOrNull()?.coerceIn(1, 5) ?: 2
+        asciiDensity = viewModel.state.get("ascii_density")?.toIntOrNull()?.coerceIn(1, 10) ?: 10
         asciiColorIdx = viewModel.state.get("ascii_color_idx")?.toIntOrNull()?.coerceIn(0, 4) ?: 0
         asciiZoomIdx = viewModel.state.get("ascii_zoom_idx")?.toIntOrNull()?.coerceIn(0, 4) ?: 0
         val savedLogsEnabled = viewModel.state.get("logs_enabled")?.toBooleanStrictOrNull() ?: true
@@ -240,8 +240,10 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         screenContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor(if (isHldDark) "#0D0A1A" else "#F2EFFA"))
         }
+        val savedCharset = viewModel.state.get("ascii_charset")?.trim().orEmpty()
         asciiBackdrop = AsciiRainBackdropView(this).apply {
             setThemeDark(isHldDark)
+            if (savedCharset.isNotEmpty()) setAsciiSymbolPreset(savedCharset)
         }
         screenContainer.addView(
             asciiBackdrop,
@@ -1854,9 +1856,26 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 }
             },
             onAvatarHexColor = { hex ->
+                viewModel.state.put("custom_avatar_hex", hex)
                 if (::matrixView.isInitialized) {
                     matrixView.setCustomHexColor(hex)
                 }
+            },
+            onAvatarColorIdx = { idx ->
+                asciiColorIdx = idx.coerceIn(0, 4)
+                viewModel.state.put("custom_avatar_hex", "")
+                viewModel.state.put("ascii_color_idx", asciiColorIdx.toString())
+                applyAvatarPalette()
+            },
+            onAvatarDensity = { dens ->
+                if (::matrixView.isInitialized) {
+                    matrixView.setAsciiDensity(dens.coerceIn(1, 10))
+                }
+            },
+            onAsciiCharset = { cs ->
+                viewModel.state.put("ascii_charset", cs)
+                if (::matrixView.isInitialized) matrixView.setAsciiSymbolPreset(cs)
+                if (::asciiBackdrop.isInitialized) asciiBackdrop.setAsciiSymbolPreset(cs)
             },
             onAsciiShape = { _, throwOut, grid ->
                 if (::matrixView.isInitialized) {
@@ -1947,6 +1966,8 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (::matrixView.isInitialized) {
             applyAvatarPalette()
             matrixView.setAsciiDensity(asciiDensity)
+            val savedCs = viewModel.state.get("ascii_charset")?.trim().orEmpty()
+            if (savedCs.isNotEmpty()) matrixView.setAsciiSymbolPreset(savedCs)
             val zoomVals = floatArrayOf(0f, 1.0f, 1.45f, 1.85f, 2.25f)
             matrixView.setZoomLevel(zoomVals[asciiZoomIdx])
         }
@@ -1977,6 +1998,13 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun applyAvatarPalette() {
         if (!::matrixView.isInitialized) return
+        val savedHex = viewModel.state.get("custom_avatar_hex")?.trim().orEmpty()
+        if (savedHex.isNotEmpty()) {
+            runCatching {
+                matrixView.setCustomHexColor(savedHex)
+                return
+            }
+        }
         when (asciiColorIdx) {
             1 -> matrixView.setCustomPalette(if (isHldDark) "#00FF41" else "#007F24", if (isHldDark) "#008F11" else "#00A82D", isHldDark)
             2 -> matrixView.setCustomPalette(if (isHldDark) "#FF2A6D" else "#B80D48", if (isHldDark) "#8A2BE2" else "#9333EA", isHldDark)
@@ -2025,6 +2053,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             text = "Color: ${colorNames[asciiColorIdx]}"
             setOnClickListener {
                 asciiColorIdx = (asciiColorIdx + 1) % colorNames.size
+                viewModel.state.put("custom_avatar_hex", "")
                 viewModel.state.put("ascii_color_idx", asciiColorIdx.toString())
                 text = "Color: ${colorNames[asciiColorIdx]}"
                 applyAvatarPalette()

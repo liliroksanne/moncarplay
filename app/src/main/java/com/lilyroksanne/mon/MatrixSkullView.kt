@@ -232,6 +232,43 @@ class MatrixSkullView @JvmOverloads constructor(
     private var matrixRowBuf = CharArray(0)
     private var ghostRowBuf = CharArray(128)
     private val asciiRamp = " .:-=+*#%@AYys"
+    private var displayRamp = " .:-=+*#%@AYys"
+
+    fun setAsciiSymbolPreset(presetOrChars: String) {
+        val clean = presetOrChars.trim()
+        when (clean.uppercase(java.util.Locale.ROOT)) {
+            "CLASSIC", "" -> {
+                displayRamp = asciiRamp
+                matrixChars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@#$%&*"
+            }
+            "CYBER" -> {
+                displayRamp = " .░▒▓█╬╠╣║═╔╗╚╝"
+                matrixChars = "░▒▓█╬╠╣║═╔╗╚╝01"
+            }
+            "RUNES" -> {
+                displayRamp = " ·:∴∵ΨΩΔΛΣΦΘΞЖ"
+                matrixChars = "ΨΩΔΛΣΦΘΞЖЯБДФЦЧШЩ"
+            }
+            "KATANA" -> {
+                displayRamp = " .･ｰｱｲｳｴｵｶｷｸｹｺ"
+                matrixChars = "ｱｲｳｴｵｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄ01"
+            }
+            "HEARTS" -> {
+                displayRamp = " ·.∘○✦★✧♣♦♥♠✿"
+                matrixChars = "♥♦♣♠★☆✦✧✿❀❂❄"
+            }
+            "BINARY" -> {
+                displayRamp = " .,:;010101#@%"
+                matrixChars = "0101010101100110#%"
+            }
+            else -> {
+                val base = clean.filter { !it.isWhitespace() }.ifEmpty { "@#%*" }
+                displayRamp = " $base"
+                matrixChars = base
+            }
+        }
+        invalidate()
+    }
     private val rampLookup = IntArray(128) { -1 }.apply {
         for (i in asciiRamp.indices) {
             val code = asciiRamp[i].code
@@ -555,13 +592,13 @@ class MatrixSkullView @JvmOverloads constructor(
             }
         }
 
-        // Ajuste automÃ¡tico de tamaÃ±o con densidad configurable (1=fino .. 5=menos detalle)
+        // Ajuste automático de tamaño con densidad configurable (10=máximo detalle .. 1=retro grueso)
         val step = when (densityStep.coerceIn(1, 10)) {
-            1, 2 -> 1
-            3, 4 -> 2
-            5, 6 -> 3
-            7, 8 -> 4
-            9 -> 5
+            10, 9 -> 1
+            8, 7 -> 2
+            6, 5 -> 3
+            4, 3 -> 4
+            2 -> 5
             else -> 6
         }
         val effCols = ((clip.cols + step - 1) / step).coerceAtLeast(1)
@@ -570,7 +607,7 @@ class MatrixSkullView @JvmOverloads constructor(
         val usableH = (height - 26f).coerceAtLeast(40f)
         val cellH = usableH / effRows.toFloat()
         val fontBoost = if (densityStep % 2 == 0) 1.07f else 0.96f
-        val charSize = (cellH / 1.15f * fontBoost).coerceIn(6f, 36f)
+        val charSize = (cellH / 1.15f * fontBoost).coerceIn(3.5f, 36f)
         if (paintSkull.textSize != charSize) {
             paintText.textSize = charSize
             paintSkull.textSize = charSize
@@ -703,7 +740,9 @@ class MatrixSkullView @JvmOverloads constructor(
                         val talkDrop = talkingOrModem && nextFloat() < 0.18f
                         val visible = !talkDrop && nextFloat() < 0.90f
                         if (visible) {
-                            bodyRowBuf[ex] = asciiRamp[dynIdx]
+                            val drLen = displayRamp.length
+                            val mappedIdx = if (drLen == rampLen) dynIdx else ((dynIdx * drLen) / rampLen).coerceIn(1, drLen - 1)
+                            bodyRowBuf[ex] = displayRamp[mappedIdx]
                             hasBody = true
                         } else {
                             bodyRowBuf[ex] = ' '
@@ -887,7 +926,14 @@ class MatrixSkullView @JvmOverloads constructor(
                 canvas.rotate(rotVal, width * 0.5f, usableH * 0.5f)
                 for (sy in 0 until sRows) {
                     val ln = activeShapeLines[sy]
-                    canvas.drawText(ln, sOrigX, sOrigY + sy * sCellH + sCellH, paintAura)
+                    val remapped = if (displayRamp == asciiRamp) ln else buildString(ln.length) {
+                        val drLen = (displayRamp.length - 1).coerceAtLeast(1)
+                        for (c in ln) {
+                            if (c == ' ') append(' ')
+                            else append(displayRamp[1 + ((c.code) % drLen)])
+                        }
+                    }
+                    canvas.drawText(remapped, sOrigX, sOrigY + sy * sCellH + sCellH, paintAura)
                 }
                 canvas.restore()
             }

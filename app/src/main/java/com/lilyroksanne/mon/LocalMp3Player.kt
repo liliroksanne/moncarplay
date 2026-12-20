@@ -61,6 +61,13 @@ internal class LocalMp3Player(
     private var speechDucking = false
     private var pausedForSpeech = false
     private var micDucking = false
+    private val duckWatchdogHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val duckWatchdogRunnable = Runnable {
+        if (micDucking) {
+            micDucking = false
+            applyVolume()
+        }
+    }
     private val shuffled = mutableListOf<Int>()
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val audioAttributes = AudioAttributes.Builder()
@@ -255,19 +262,26 @@ internal class LocalMp3Player(
     }
 
     fun setMicDucking(enabled: Boolean) {
+        duckWatchdogHandler.removeCallbacks(duckWatchdogRunnable)
         micDucking = enabled
+        if (enabled) {
+            duckWatchdogHandler.postDelayed(duckWatchdogRunnable, 25_000L)
+        }
         applyVolume()
     }
 
     private fun applyVolume() {
-        // Curva perceptual cuadrática + atenuación DSP (Equalizer/LoudnessEnhancer) para estéreos CarPlay que ignoran STREAM_MUSIC
-        val norm = (volume / 100f).coerceIn(0f, 1f)
-        val musicBase = (norm * norm) / VOICE_VOLUME_MULTIPLIER
-        val factor = if (micDucking) 0.18f else 1f
-        val level = if (volume <= 0) 0f else (musicBase * factor).coerceIn(0f, 1f)
+        // El volumen principal lo controla el dispositivo (AudioManager.STREAM_MUSIC);
+        // el reproductor queda al 100% y solo baja suavemente (0.58f) cuando Alice o Lily hablan.
+        val level = when {
+            volume <= 0 -> 0f
+            micDucking -> 0.58f
+            else -> 1f
+        }
         if (ready) {
             runCatching { player?.setVolume(level, level) }
-            applyDspVolumeAttenuation(if (micDucking) norm * 0.35f else norm)
+            runCatching { loudnessEnhancer?.enabled = false }
+            runCatching { equalizer?.let { eqPreset.applyTo(it) } }
         }
     }
 
