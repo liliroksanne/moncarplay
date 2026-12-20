@@ -61,13 +61,13 @@ internal class AlbumArtwork(private val context: Context, private val maxEdge: I
                 pending.delete()
             }
             directory.listFiles { file -> file.extension == "jpg" }
-                ?.sortedByDescending { it.lastModified() }?.drop(20)?.forEach { it.delete() }
+                ?.sortedByDescending { it.lastModified() }?.drop(16)?.forEach { it.delete() }
         }
         return Result(bitmap, genre)
     }
 
     private fun readMetadata(track: Uri, fallback: String, includePicture: Boolean = false): Metadata {
-        val parts = cleanTrackLabel(fallback).split(Regex("""\s+[-–—]\s+"""), limit = 2)
+        val parts = cleanTrackLabel(fallback).split(DASH_SPLIT, limit = 2)
         val guessedTitle = parts.last()
         val guessedArtist = if (parts.size == 2) parts.first() else ""
         return runCatching {
@@ -178,13 +178,13 @@ internal class AlbumArtwork(private val context: Context, private val maxEdge: I
     }
 
     private fun artistKey(value: String): String =
-        normalized(value).replace(Regex("""^(?:the|los|las) (?=.{3,}$)"""), "")
+        normalized(value).replace(LEADING_ARTICLE, "")
 
     private fun cleanTrackLabel(value: String): String = value.trim()
-        .replace(Regex("""(?i)\.(?:mp3|m4a|flac|wav)$"""), "")
+        .replace(AUDIO_EXT, "")
         .replace('_', ' ')
-        .replace(Regex("""^\s*\d{1,3}[.)]\s+"""), "")
-        .replace(Regex("""(?i)\s*[\[(](?:v[ií]deo oficial|official (?:music )?video|official audio|audio oficial|lyrics?|letra|hd|4k)[\])]\s*$"""), "")
+        .replace(TRACK_NUM_PREFIX, "")
+        .replace(VIDEO_SUFFIX, "")
         .trim()
 
     private fun itunesFacts(tags: Metadata): List<String> {
@@ -272,7 +272,7 @@ internal class AlbumArtwork(private val context: Context, private val maxEdge: I
 
     private fun cleanHtml(html: String): String =
         android.text.Html.fromHtml(html, android.text.Html.FROM_HTML_MODE_COMPACT)
-            .toString().replace(Regex("\\s+"), " ").trim()
+            .toString().replace(WHITESPACE_RUN, " ").trim()
 
 
     private fun artistCredit(record: JSONObject): String {
@@ -304,8 +304,14 @@ internal class AlbumArtwork(private val context: Context, private val maxEdge: I
         get(address, setOf("musicbrainz.org"), 512 * 1024)
     }
 
-    private fun cover(kind: String, id: String): Bitmap? =
-        get("https://coverartarchive.org/$kind/$id/front-500", COVER_HOSTS, 3 * 1024 * 1024)?.let(::decode)
+    private fun cover(kind: String, id: String): Bitmap? {
+        if (maxEdge <= 256) {
+            get("https://coverartarchive.org/$kind/$id/front-250", COVER_HOSTS, 1024 * 1024)
+                ?.let(::decode)
+                ?.let { return it }
+        }
+        return get("https://coverartarchive.org/$kind/$id/front-500", COVER_HOSTS, 2 * 1024 * 1024)?.let(::decode)
+    }
 
     private fun findGenre(item: JSONObject): String? {
         val tags = item.optJSONArray("genres") ?: item.optJSONArray("tags") ?: return null
@@ -413,11 +419,19 @@ internal class AlbumArtwork(private val context: Context, private val maxEdge: I
 
     private fun normalized(value: String): String =
         Normalizer.normalize(value.lowercase(Locale.ROOT), Normalizer.Form.NFD)
-            .replace(Regex("\\p{M}+"), "")
-            .replace(Regex("[^\\p{L}\\p{N}]+"), " ")
+            .replace(DIACRITICS, "")
+            .replace(NON_ALNUM, " ")
             .trim()
 
     private companion object {
+        val DASH_SPLIT = Regex("""\s+[-–—]\s+""")
+        val LEADING_ARTICLE = Regex("""^(?:the|los|las) (?=.{3,}$)""")
+        val AUDIO_EXT = Regex("""(?i)\.(?:mp3|m4a|flac|wav)$""")
+        val TRACK_NUM_PREFIX = Regex("""^\s*\d{1,3}[.)]\s+""")
+        val VIDEO_SUFFIX = Regex("""(?i)\s*[\[(](?:v[ií]deo oficial|official (?:music )?video|official audio|audio oficial|lyrics?|letra|hd|4k)[\])]\s*$""")
+        val WHITESPACE_RUN = Regex("""\s+""")
+        val DIACRITICS = Regex("""\p{M}+""")
+        val NON_ALNUM = Regex("""[^\p{L}\p{N}]+""")
         val LIVE_EDITION = Regex("""\b(en vivo|live|en directo)\b""")
         val WEB_RESULT = Regex(
             """<a\b([^>]*\bclass=["'][^"']*\bresult__a\b[^"']*["'][^>]*)>(.*?)</a>""",

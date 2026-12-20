@@ -280,18 +280,19 @@ internal object CyberDialogs {
     ): LinearLayout = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.END
+        val compact = context.resources.displayMetrics.widthPixels < dp(420)
         actions.forEachIndexed { idx, action ->
             val btn = monButton(context, action.label, action.label, action.accent) {
                 action.onClick(dialog)
                 if (action.dismissOnClick) dialog.dismiss()
             }.apply {
-                textSize = 12.5f
-                setPadding(dp(12), 0, dp(12), 0)
+                textSize = if (compact) 11f else 12.5f
+                setPadding(dp(if (compact) 6 else 12), 0, dp(if (compact) 6 else 12), 0)
             }
             addView(
                 btn,
-                LinearLayout.LayoutParams(0, dp(44), 1f).apply {
-                    if (idx > 0) marginStart = dp(8)
+                LinearLayout.LayoutParams(0, dp(if (compact) 40 else 44), 1f).apply {
+                    if (idx > 0) marginStart = dp(if (compact) 5 else 8)
                 }
             )
         }
@@ -301,7 +302,16 @@ internal object CyberDialogs {
         dialog.show()
         val metrics = context.resources.displayMetrics
         val density = metrics.density
-        val widthPx = (metrics.widthPixels * 0.62f).toInt().coerceIn((300 * density).toInt(), (560 * density).toInt())
-        dialog.window?.setLayout(widthPx, maxHeight)
+        val isPortrait = metrics.widthPixels <= metrics.heightPixels
+        val maxAllowed = (metrics.widthPixels - (20 * density).toInt()).coerceAtLeast((240 * density).toInt())
+        val targetFraction = if (isPortrait) 0.92f else 0.64f
+        val widthPx = (metrics.widthPixels * targetFraction).toInt()
+            .coerceIn(minOf((280 * density).toInt(), maxAllowed), minOf((560 * density).toInt(), maxAllowed))
+        val clampedHeight = if (maxHeight > 0) {
+            maxHeight.coerceAtMost((metrics.heightPixels * 0.86f).toInt())
+        } else {
+            maxHeight
+        }
+        dialog.window?.setLayout(widthPx, clampedHeight)
     }
 }

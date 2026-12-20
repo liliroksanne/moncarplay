@@ -1,33 +1,20 @@
-package com.lilyroksanne.mon
+﻿package com.lilyroksanne.mon
 
 import android.content.Context
-import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.AttributeSet
 import android.view.View
-import androidx.core.content.ContextCompat
-import androidx.core.graphics.drawable.toBitmap
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import kotlin.math.sin
-import kotlin.random.Random
 
 /**
- * Ultra-optimized Matrix ASCII avatar view built for limited CarPlay hardware.
- * Preserves ALL original animations (frame cycling, fade-in, Matrix shimmer,
- * analog modem glitch, bizarre idle glitch) in a clean austere mode:
- * - Row-batched canvas.drawText(charArray, 0, cols, ...) cuts draw calls by ~50x.
- * - Precomputes compact ByteArray luminance maps asynchronously off the UI thread.
- * - Zero allocations in onDraw() and austere ~9.5 FPS frame pacing.
+ * Renderizador Matrix ASCII centrado basado en matrices precalculadas (AvatarGifData.kt).
+ * Reproduce los cuadros de cada GIF cuadro por cuadro sin rotaciones ni deformaciones artificiales,
+ * manteniendo la lluvia Matrix y el efecto de materializaciÃ³n en cascada al aparecer.
  */
 class MatrixSkullView @JvmOverloads constructor(
     context: Context,
@@ -37,80 +24,103 @@ class MatrixSkullView @JvmOverloads constructor(
 
     var matrixColor: Int = Color.parseColor("#8A2BE2")
         set(value) { field = value; updatePaints() }
-    var skullColor: Int = Color.parseColor("#DA70D6")
+    var skullColor: Int = Color.parseColor("#E879F9")
         set(value) { field = value; updatePaints() }
     var matrixAlpha: Int = 85
         set(value) { field = value; updatePaints() }
     var skullAlpha: Int = 255
         set(value) { field = value; updatePaints() }
 
-    var initialFadeDurationMillis: Long = 1400L
-    var frameIntervalMillis: Long = 105L // ~9.5 FPS austere smooth Matrix animation
+    var materializeDurationMillis: Long = 1400L
+    var frameIntervalMillis: Long = 50L
+    var maxCols: Int = 72
+    var maxRows: Int = 52
+    var minWaitSeconds: Float = 0.5f
+    var maxWaitSeconds: Float = 0.95f
     var matrixChars: String = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789@#$%&*+|@-/\\<>"
 
     private var isModemSoundActive = false
+    private var dancePlaying = false
+    private var talking = false
+    private var danceGenre: String? = null
+    private var densityStep = 2 // 1=fino .. 5=grueso (menos detalle)
+    private var customColorOverride: Int? = null
+    private var customRainOverride: Int? = null
+    // Zoom y paneo suave random de cÃ¡mara (izquierda <-> derecha, zoom in/out sutil)
+    private var manualZoom: Float = 0f
+    private var targetAutoZoom: Float = 1.0f
+    private var smoothZoom: Float = 1.0f
+    private var targetPanX: Float = 0f
+    private var smoothPanX: Float = 0f
+    private var targetPanY: Float = 0f
+    private var smoothPanY: Float = 0f
+    private var isBizarreGlitchActive = false
+    private var nextBizarreToggleMs = SystemClock.elapsedRealtime() + 14_000L
 
-    var minWaitSeconds: Float = 0.45f
-    var maxWaitSeconds: Float = 0.95f
+    private var gifFrameIdx = 0
+    private var lastGifTickMs = 0L
+    private val trailFrames = ArrayDeque<List<String>>(4)
+    private var allowedDanceNames: Set<String>? = null
+    private var audioEnergy = 0.5f
+    private var hasAudioEnergy = false
+    private var lastAudioEnergyMs = 0L
+    private var activeClipIdx = 0
+    private var nextCamShiftMs = SystemClock.elapsedRealtime() + 3500L
 
-    private val asciiRamp = " .:-=+*#%@AYys"
+    private val paintDancerLabel = Paint().apply {
+        typeface = Typeface.MONOSPACE
+        isAntiAlias = true
+        color = Color.parseColor("#FFD166")
+        textAlign = Paint.Align.CENTER
+    }
+
+    private var rngState: Int = (SystemClock.elapsedRealtime().toInt() xor 0x5F3759DF) or 1
 
     private val paintText = Paint().apply {
         typeface = Typeface.MONOSPACE
         isAntiAlias = false
-        textSize = 32f
+        textSize = 18f
     }
 
     private val paintSkull = Paint().apply {
         typeface = Typeface.MONOSPACE
         isAntiAlias = false
-        textSize = 32f
+        textSize = 18f
     }
 
     private val paintGlitch = Paint().apply {
         typeface = Typeface.MONOSPACE
         isAntiAlias = false
-        textSize = 32f
+        textSize = 18f
         color = Color.WHITE
     }
 
-    private var lastActivityTime = System.currentTimeMillis()
-    private var isBizarreIdleGlitchActive = false
-    private var bizarreGlitchEndTime = 0L
+    private val paintGhost = Paint().apply {
+        typeface = Typeface.MONOSPACE
+        isAntiAlias = false
+        textSize = 18f
+    }
 
-    private var frameResIds: List<Int> = emptyList()
-    @Volatile
-    private var grayMapsList: List<ByteArray> = emptyList()
-    @Volatile
-    private var gridRows = 0
-    @Volatile
-    private var gridCols = 0
-    private var cachedCharHeight = 31.2f
-    private var currentFrameIndex = 0
-
-    // Preallocated row buffers for 1-call-per-row batch drawing (zero allocations in onDraw)
     private var matrixRowBuf = CharArray(0)
-    private var skullRowBuf = CharArray(0)
-
+    private var ghostRowBuf = CharArray(128)
+    private val asciiRamp = " .:-=+*#%@AYys"
+    private val rampLookup = IntArray(128) { -1 }.apply {
+        for (i in asciiRamp.indices) {
+            val code = asciiRamp[i].code
+            if (code in 0..127) this[code] = i
+        }
+    }
     private val handler = Handler(Looper.getMainLooper())
-    private val buildScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private var buildJob: Job? = null
-    private var viewCreationTime = System.currentTimeMillis()
-    private var nextFrameSwitchTime = 0L
-
+    private var viewCreationTime = SystemClock.elapsedRealtime()
+    private var isDematerializing = false
+    private var dematStartMs = 0L
+    private var dematCallback: (() -> Unit)? = null
     private var wantsAnimation = false
     private var isLoopPosted = false
 
     private val runnable = object : Runnable {
         override fun run() {
             if (!isLoopPosted) return
-            val now = System.currentTimeMillis()
-            val maps = grayMapsList
-            if (maps.isNotEmpty() && now >= nextFrameSwitchTime) {
-                currentFrameIndex = (currentFrameIndex + 1) % maps.size
-                val randomSeconds = Random.nextDouble(minWaitSeconds.toDouble(), maxWaitSeconds.toDouble())
-                nextFrameSwitchTime = now + (randomSeconds * 1000).toLong()
-            }
             invalidate()
             if (isLoopPosted) {
                 handler.postDelayed(this, frameIntervalMillis)
@@ -122,9 +132,117 @@ class MatrixSkullView @JvmOverloads constructor(
         updatePaints()
     }
 
+    private fun nextInt32(): Int {
+        var x = rngState
+        x = x xor (x shl 13)
+        x = x xor (x ushr 17)
+        x = x xor (x shl 5)
+        rngState = x
+        return x
+    }
+
+    private fun nextFloat(): Float = (nextInt32() and 0x7FFFFF) * (1f / 8388608f)
+
+    private fun nextBounded(bound: Int): Int = ((nextInt32() and 0x7FFFFFFF) % bound)
+
     fun setAnimationRunning(running: Boolean) {
         wantsAnimation = running
         syncAnimationLoop()
+    }
+
+    fun replayMaterialize() {
+        isDematerializing = false
+        dematCallback = null
+        viewCreationTime = SystemClock.elapsedRealtime()
+        isModemSoundActive = true
+        handler.postDelayed({ isModemSoundActive = false }, 1150L)
+        invalidate()
+    }
+
+    fun playDematerialize(onDone: () -> Unit) {
+        isDematerializing = true
+        dematStartMs = SystemClock.elapsedRealtime()
+        dematCallback = onDone
+        isModemSoundActive = true
+        invalidate()
+    }
+
+    fun setMusicDance(playing: Boolean, genre: String?) {
+        dancePlaying = playing
+        danceGenre = genre
+        if (!playing) hasAudioEnergy = false
+        invalidate()
+    }
+
+    fun updateAudioEnergy(energy: Float) {
+        audioEnergy = audioEnergy * 0.60f + energy.coerceIn(0f, 1f) * 0.40f
+        hasAudioEnergy = true
+        lastAudioEnergyMs = SystemClock.elapsedRealtime()
+    }
+
+    fun setAllowedDances(allowed: Set<String>?) {
+        allowedDanceNames = allowed
+    }
+
+    fun nextDanceMove() {
+        val clip = activeClip() ?: return
+        if (clip.frames.isNotEmpty()) {
+            gifFrameIdx = (gifFrameIdx + 1) % clip.frames.size
+        }
+        invalidate()
+    }
+
+    fun setTalking(isTalking: Boolean) {
+        talking = isTalking
+        invalidate()
+    }
+
+    fun setThemeDark(dark: Boolean) {
+        matrixColor = customRainOverride ?: Color.parseColor(if (dark) "#8F265C" else "#8F265C")
+        skullColor = customColorOverride ?: Color.parseColor(if (dark) "#A82D6C" else "#8F265C")
+        matrixAlpha = if (dark) 95 else 75
+        paintDancerLabel.color = Color.parseColor("#8F265C")
+        updatePaints()
+        invalidate()
+    }
+
+    fun setAsciiDensity(step: Int) {
+        densityStep = step.coerceIn(1, 5)
+        invalidate()
+    }
+
+    fun setCustomPalette(skullHex: String?, rainHex: String?, dark: Boolean) {
+        customColorOverride = skullHex?.let { Color.parseColor(it) }
+        customRainOverride = rainHex?.let { Color.parseColor(it) }
+        setThemeDark(dark)
+    }
+
+    /**
+     * 0f = AUTO dinÃ¡mico (intercala cuerpo completo, plano medio y close-up a la cabeza).
+     * > 0f = zoom manual fijo (ej. 1.0f .. 2.4f).
+     */
+    fun setZoomLevel(zoom: Float) {
+        manualZoom = if (zoom <= 0f) 0f else zoom.coerceIn(1.0f, 2.5f)
+        invalidate()
+    }
+
+    fun setCharacterSizePx(size: Float) {
+        paintText.textSize = size
+        paintSkull.textSize = size
+        paintGlitch.textSize = size
+        invalidate()
+    }
+
+    fun setImageFrames(resIds: List<Int>) {
+        // Conservado por compatibilidad; ahora se usan directamente las matrices de AvatarGifData.clips
+        viewCreationTime = SystemClock.elapsedRealtime()
+        invalidate()
+    }
+
+    fun resetIdleTimer() {}
+
+    fun setModemSoundActive(active: Boolean) {
+        isModemSoundActive = active
     }
 
     private fun syncAnimationLoop() {
@@ -138,132 +256,11 @@ class MatrixSkullView @JvmOverloads constructor(
         }
     }
 
-    fun setModemSoundActive(active: Boolean) {
-        isModemSoundActive = active
-        resetIdleTimer()
-    }
-
-    fun resetIdleTimer() {
-        lastActivityTime = System.currentTimeMillis()
-        isBizarreIdleGlitchActive = false
-        bizarreGlitchEndTime = 0L
-    }
-
     private fun updatePaints() {
         paintText.color = matrixColor
         paintText.alpha = matrixAlpha
         paintSkull.color = skullColor
         paintSkull.alpha = skullAlpha
-    }
-
-    fun setCharacterSizePx(size: Float) {
-        if (paintText.textSize == size) return
-        grayMapsList = emptyList()
-        paintText.textSize = size
-        paintSkull.textSize = size
-        paintGlitch.textSize = size
-        scheduleAsyncBuild(width, height)
-    }
-
-    fun setImageFrames(resIds: List<Int>) {
-        frameResIds = resIds.toList()
-        grayMapsList = emptyList()
-        currentFrameIndex = 0
-        viewCreationTime = System.currentTimeMillis()
-        nextFrameSwitchTime = viewCreationTime + 500L
-        if (width > 0 && height > 0) {
-            scheduleAsyncBuild(width, height)
-        }
-    }
-
-    private fun scheduleAsyncBuild(w: Int, h: Int) {
-        if (frameResIds.isEmpty() || w <= 0 || h <= 0) return
-        val idsSnapshot = frameResIds
-        val charW = paintText.measureText("W").coerceAtLeast(1f)
-        val charH = (paintText.textSize * 1.2f).coerceAtLeast(1f)
-        val targetCols = (w / charW).toInt().coerceIn(1, 90)
-        val targetRows = (h / charH).toInt().coerceIn(1, 60)
-
-        buildJob?.cancel()
-        buildJob = buildScope.launch {
-            val cacheByResId = HashMap<Int, ByteArray>()
-            val result = ArrayList<ByteArray>(idsSnapshot.size)
-            for (resId in idsSnapshot) {
-                val existing = cacheByResId[resId]
-                if (existing != null) {
-                    result.add(existing)
-                    continue
-                }
-                val drawable = ContextCompat.getDrawable(context, resId) ?: continue
-                val bmp = drawable.toBitmap()
-                val grayMap = buildGrayMap(bmp, targetCols, targetRows, charW, charH)
-                cacheByResId[resId] = grayMap
-                result.add(grayMap)
-            }
-            withContext(Dispatchers.Main) {
-                cachedCharHeight = charH
-                gridCols = targetCols
-                gridRows = targetRows
-                if (matrixRowBuf.size != targetCols) {
-                    matrixRowBuf = CharArray(targetCols)
-                    skullRowBuf = CharArray(targetCols)
-                }
-                grayMapsList = result
-                invalidate()
-            }
-        }
-    }
-
-    private fun buildGrayMap(
-        bmp: Bitmap,
-        targetCols: Int,
-        targetRows: Int,
-        charW: Float,
-        charH: Float
-    ): ByteArray {
-        val scale = minOf(
-            targetCols * charW / bmp.width,
-            targetRows * charH / bmp.height
-        )
-        val scaledWidth = (bmp.width * scale / charW).toInt().coerceIn(1, targetCols)
-        val scaledHeight = (bmp.height * scale / charH).toInt().coerceIn(1, targetRows)
-
-        val scaledBitmap = Bitmap.createScaledBitmap(bmp, scaledWidth, scaledHeight, true)
-        val grayMap = ByteArray(targetRows * targetCols) { 0xFF.toByte() }
-        val pixels = IntArray(scaledWidth * scaledHeight)
-        try {
-            scaledBitmap.getPixels(pixels, 0, scaledWidth, 0, 0, scaledWidth, scaledHeight)
-            val offsetY = (targetRows - scaledHeight) / 2
-            val offsetX = (targetCols - scaledWidth) / 2
-
-            for (y in 0 until scaledHeight) {
-                val rowOffset = (y + offsetY) * targetCols + offsetX
-                val srcOffset = y * scaledWidth
-                for (x in 0 until scaledWidth) {
-                    val pixel = pixels[srcOffset + x]
-                    val alpha = (pixel ushr 24) and 0xFF
-                    if (alpha < 16) {
-                        grayMap[rowOffset + x] = 0xFF.toByte()
-                    } else {
-                        val red = (pixel shr 16) and 0xFF
-                        val green = (pixel shr 8) and 0xFF
-                        val blue = pixel and 0xFF
-                        val gray = (red * 77 + green * 150 + blue * 29) shr 8
-                        grayMap[rowOffset + x] = gray.toByte()
-                    }
-                }
-            }
-        } finally {
-            if (scaledBitmap !== bmp && !scaledBitmap.isRecycled) scaledBitmap.recycle()
-        }
-        return grayMap
-    }
-
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        super.onSizeChanged(w, h, oldw, oldh)
-        if (w > 0 && h > 0) {
-            scheduleAsyncBuild(w, h)
-        }
     }
 
     override fun onAttachedToWindow() {
@@ -281,118 +278,295 @@ class MatrixSkullView @JvmOverloads constructor(
         syncAnimationLoop()
     }
 
-    override fun onDraw(canvas: Canvas) {
-        val maps = grayMapsList
-        val rows = gridRows
-        val cols = gridCols
-        if (maps.isEmpty() || rows <= 0 || cols <= 0 || matrixRowBuf.size < cols) return
-
-        if (currentFrameIndex >= maps.size) currentFrameIndex = 0
-        val currentGrayMap = maps[currentFrameIndex]
-
-        val currentTime = System.currentTimeMillis()
-        val elapsed = currentTime - viewCreationTime
-        val initialFadeFactor = (elapsed / initialFadeDurationMillis.toFloat()).coerceIn(0f, 1f)
-
-        val idleMillis = currentTime - lastActivityTime
-        val idleThresholdMillis = 27_000L
-
-        if (idleMillis > idleThresholdMillis) {
-            if (!isBizarreIdleGlitchActive && currentTime > bizarreGlitchEndTime) {
-                if (Random.nextFloat() < 0.06f) {
-                    isBizarreIdleGlitchActive = true
-                    bizarreGlitchEndTime = currentTime + Random.nextLong(1000L, 2500L)
+    private fun activeClipsPool(): List<AsciiGifClip> {
+        val clips = AvatarGifData.clips
+        if (clips.isEmpty()) return emptyList()
+        val matched = when {
+            talking -> clips.filter { it.name.contains("talk") }
+            dancePlaying -> {
+                val allDances = clips.filter { it.name.contains("dance") }
+                val allowed = allowedDanceNames
+                val filteredDances = if (!allowed.isNullOrEmpty()) {
+                    allDances.filter { it.name in allowed }.ifEmpty { allDances }
+                } else allDances
+                val idles = clips.filter { it.name.contains("idle") }
+                val energyLive = hasAudioEnergy && (SystemClock.elapsedRealtime() - lastAudioEnergyMs < 2500L)
+                when {
+                    energyLive && audioEnergy < 0.14f && idles.isNotEmpty() -> idles
+                    energyLive && audioEnergy < 0.35f && filteredDances.isNotEmpty() && idles.isNotEmpty() ->
+                        if (nextFloat() < 0.40f) idles else filteredDances
+                    filteredDances.isNotEmpty() && idles.isNotEmpty() && nextFloat() < 0.12f -> idles
+                    else -> filteredDances
                 }
-            } else if (isBizarreIdleGlitchActive && currentTime > bizarreGlitchEndTime) {
-                isBizarreIdleGlitchActive = false
-                bizarreGlitchEndTime = currentTime + Random.nextLong(3500L, 7500L)
             }
-        } else {
-            isBizarreIdleGlitchActive = false
-            bizarreGlitchEndTime = 0L
+            else -> clips.filter { it.name.contains("idle") }
+        }
+        return matched.ifEmpty { clips }
+    }
+
+    private fun pickNextRandomClip() {
+        val pool = activeClipsPool()
+        if (pool.isEmpty()) return
+        val chosen = if (pool.size == 1) pool[0] else pool[nextBounded(pool.size)]
+        val globalIdx = AvatarGifData.clips.indexOf(chosen)
+        activeClipIdx = if (globalIdx >= 0) globalIdx else 0
+    }
+
+    private fun activeClip(): AsciiGifClip? {
+        val clips = AvatarGifData.clips
+        if (clips.isEmpty()) return null
+        val c = clips.getOrNull(activeClipIdx)
+        if (c != null) {
+            val valid = when {
+                talking -> c.name.contains("talk") || clips.none { it.name.contains("talk") }
+                dancePlaying -> c.name.contains("dance") || c.name.contains("idle")
+                else -> c.name.contains("idle") || clips.none { it.name.contains("idle") }
+            }
+            if (valid) return c
+        }
+        pickNextRandomClip()
+        return clips.getOrNull(activeClipIdx) ?: clips.first()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val clip = activeClip() ?: return
+        if (clip.frames.isEmpty() || width <= 0 || height <= 0) return
+
+        val currentTime = SystemClock.elapsedRealtime()
+        val matProgress = ((currentTime - viewCreationTime) / materializeDurationMillis.toFloat()).coerceIn(0f, 1f)
+        val dematProgress = if (isDematerializing) {
+            ((currentTime - dematStartMs) / 1200f).coerceIn(0f, 1f)
+        } else 0f
+
+        if (isDematerializing && dematProgress >= 1f) {
+            isDematerializing = false
+            isModemSoundActive = false
+            val cb = dematCallback
+            dematCallback = null
+            handler.post { cb?.invoke() }
+            return
         }
 
-        val charHeight = cachedCharHeight
-        val rampLen = asciiRamp.length
+        val revealRow = matProgress * (clip.rows + 4)
+
+        // Avance cuadro por cuadro; velocidad reactiva a la energía de frecuencias
+        val energyLive = dancePlaying && hasAudioEnergy && (currentTime - lastAudioEnergyMs < 2500L)
+        val effectiveDelayMs = if (energyLive) {
+            (clip.frameDelayMs * (1.28f - audioEnergy * 0.55f)).toLong().coerceIn(55L, 210L)
+        } else {
+            clip.frameDelayMs
+        }
+        val shouldAnimateFrames = dancePlaying || talking || clip.frames.size > 1
+        if (shouldAnimateFrames && currentTime - lastGifTickMs >= effectiveDelayMs) {
+            clip.frames.getOrNull(gifFrameIdx)?.split("\n")?.let { f ->
+                if (trailFrames.size >= 3) trailFrames.removeFirst()
+                trailFrames.addLast(f)
+            }
+            lastGifTickMs = currentTime
+            gifFrameIdx++
+            if (gifFrameIdx >= clip.frames.size) {
+                gifFrameIdx = 0
+                pickNextRandomClip()
+            }
+        }
+        val frameBlend = ((currentTime - lastGifTickMs).toFloat() / effectiveDelayMs.coerceAtLeast(1L)).coerceIn(0f, 1f)
+        val useGhostBlend = clip.frames.size <= 12 && trailFrames.isNotEmpty()
+
+        // CÃ¡mara sutil y random: zoom in/out + paneo izquierda <-> derecha
+        if (currentTime >= nextCamShiftMs) {
+            nextCamShiftMs = currentTime + 3200L + nextBounded(3500)
+            val roll = nextFloat()
+            targetAutoZoom = when {
+                roll < 0.38f -> 1.0f
+                roll < 0.72f -> 1.25f + nextFloat() * 0.25f
+                else -> 1.55f + nextFloat() * 0.30f
+            }
+            targetPanX = (nextFloat() * 2f - 1f) * 0.12f
+            targetPanY = if (targetAutoZoom > 1.15f) (0.04f + nextFloat() * 0.10f) else 0f
+        }
+
+        val targetZoom = when {
+            manualZoom > 0f -> manualZoom
+            talking -> 1.72f
+            else -> targetAutoZoom
+        }
+        smoothZoom += (targetZoom - smoothZoom) * 0.045f
+        val wantPanX = if (manualZoom == 1.0f) 0f else targetPanX
+        val wantPanY = if (manualZoom == 1.0f) 0f else targetPanY
+        smoothPanX += (wantPanX - smoothPanX) * 0.045f
+        smoothPanY += (wantPanY - smoothPanY) * 0.045f
+
+        // Glitch ocasional estilo CarPlay (de vez en cuando cada ~15-24s por ~1.4s)
+        if (currentTime >= nextBizarreToggleMs) {
+            isBizarreGlitchActive = !isBizarreGlitchActive
+            nextBizarreToggleMs = currentTime + if (isBizarreGlitchActive) {
+                1000L + nextBounded(1300)
+            } else {
+                14_000L + nextBounded(10_000)
+            }
+        }
+
+        // Ajuste automÃ¡tico de tamaÃ±o con densidad configurable (1=fino .. 5=menos detalle)
+        val step = densityStep.coerceIn(1, 5)
+        val effCols = ((clip.cols + step - 1) / step).coerceAtLeast(1)
+        val effRows = ((clip.rows + step - 1) / step).coerceAtLeast(1)
+
+        val usableH = (height - 26f).coerceAtLeast(40f)
+        val cellH = usableH / effRows.toFloat()
+        val charSize = (cellH / 1.15f).coerceIn(6f, 34f)
+        if (paintSkull.textSize != charSize) {
+            paintText.textSize = charSize
+            paintSkull.textSize = charSize
+            paintGlitch.textSize = charSize
+        }
+
+        val charW = paintSkull.measureText("W").coerceAtLeast(1f)
+        val blockW = effCols * charW
+        val blockH = effRows * cellH
+        val originX = (width - blockW) * 0.5f
+        val originY = ((usableH - blockH) * 0.5f).coerceAtLeast(0f)
+
+        if (matrixRowBuf.size != effCols) {
+            matrixRowBuf = CharArray(effCols)
+        }
+        val bodyRowBuf = CharArray(effCols)
+
+        val frameLines = clip.frames[gifFrameIdx % clip.frames.size].split('\n')
         val matrixLen = matrixChars.length
 
-        val analogInterferenceActive = isModemSoundActive && Random.nextFloat() < 0.4f
-        val glitchBlockStartY = if (analogInterferenceActive) Random.nextInt(0, rows) else -1
-        val glitchBlockHeight = if (analogInterferenceActive) Random.nextInt(2, 8) else 0
-        val analogShift = if (analogInterferenceActive) (Random.nextFloat() * 64f - 32f) else 0f
-        val useGlitchColor = analogInterferenceActive && Random.nextFloat() < 0.3f
+        // Secuencia de ruido al hablar (como en CarPlay) o cuando se activa el mÃ³dem / desmaterializaciÃ³n
+        val talkingOrModem = isModemSoundActive || talking || isDematerializing
+        val analogInterferenceActive = talkingOrModem && nextFloat() < (if (isDematerializing) 0.85f else 0.40f)
+        val glitchBlockStartY = if (analogInterferenceActive) nextBounded(effRows) else -1
+        val glitchBlockHeight = if (analogInterferenceActive) 2 + nextBounded(6) else 0
+        val analogShift = if (analogInterferenceActive) (nextFloat() * 48f - 24f) else 0f
+        val useGlitchColor = analogInterferenceActive && nextFloat() < 0.30f
+        val bizarreActive = isBizarreGlitchActive && nextFloat() < 0.25f
 
-        val bizarreInterferenceActive = isBizarreIdleGlitchActive && Random.nextFloat() < 0.12f
-        val bizarreInvertMap = isBizarreIdleGlitchActive && Random.nextBoolean()
-        val bizarreAsciiShift = if (isBizarreIdleGlitchActive) Random.nextInt(0, rampLen) else 0
+        val effRevealRow = matProgress * (effRows + 4)
 
-        for (y in 0 until rows) {
-            val isRowGlitched = analogInterferenceActive && y >= glitchBlockStartY && y < (glitchBlockStartY + glitchBlockHeight)
-            val bizarreWaveShift = if (bizarreInterferenceActive) (sin(y / 5.0) * 32.0).toFloat() else 0f
-            val rowShiftX = (if (isRowGlitched) analogShift else 0f) + bizarreWaveShift
-            val posY = y * charHeight + charHeight
-            val rowOffset = y * cols
+        canvas.save()
+        canvas.clipRect(0f, 0f, width.toFloat(), usableH)
+        canvas.translate(smoothPanX * width, smoothPanY * usableH)
+        if (smoothZoom > 1.01f) {
+            // Enfocar hacia la parte superior (cabeza/hombros) al hacer zoom in
+            canvas.scale(smoothZoom, smoothZoom, width * 0.5f, usableH * 0.18f)
+        }
 
-            var hasMatrixChars = false
-            var hasSkullChars = false
+        for (ey in 0 until effRows) {
+            val srcY = ey * step
+            val isRowGlitched = analogInterferenceActive && ey >= glitchBlockStartY && ey < (glitchBlockStartY + glitchBlockHeight)
+            val bizarreShift = if (bizarreActive && (ey % 3 == 0)) (nextFloat() * 24f - 12f) else 0f
+            val rowX = originX + (if (isRowGlitched) analogShift else 0f) + bizarreShift
+            val posY = originY + ey * cellH + cellH
 
-            for (x in 0 until cols) {
-                if (Random.nextFloat() < 0.11f) {
-                    matrixRowBuf[x] = matrixChars[Random.nextInt(matrixLen)]
-                    hasMatrixChars = true
+            val rowDistFromFrontier = ey - effRevealRow
+            val dematCutRow = if (isDematerializing) (1f - dematProgress) * effRows else effRows.toFloat() + 10f
+            val rowRevealed = rowDistFromFrontier <= 0f && ey <= dematCutRow
+            val isFrontierRain = (matProgress < 1f && rowDistFromFrontier > 0f && rowDistFromFrontier < 4.5f) ||
+                (isDematerializing && kotlin.math.abs(ey - dematCutRow) < 4.5f)
+
+            // Ruido ASCII sutil (el ruido principal de pantalla completa lo lleva el Ã¡lbum ASCII de fondo)
+            var hasMatrix = false
+            for (ex in 0 until effCols) {
+                val prob = if (isFrontierRain) 0.45f else 0.018f
+                if (nextFloat() < prob) {
+                    matrixRowBuf[ex] = matrixChars[nextBounded(matrixLen)]
+                    hasMatrix = true
                 } else {
-                    matrixRowBuf[x] = ' '
+                    matrixRowBuf[ex] = ' '
                 }
+            }
+            if (hasMatrix) {
+                canvas.drawText(matrixRowBuf, 0, effCols, rowX, posY, paintText)
+            }
 
-                val rawGray = currentGrayMap[rowOffset + x].toInt() and 0xFF
-                val baseGray = if (bizarreInvertMap) 255 - rawGray else rawGray
-
-                if (baseGray < 240) {
-                    val noise = Random.nextInt(-5, 6)
-                    val dynamicGray = (baseGray + noise).coerceIn(0, 255)
-                    var index = (dynamicGray * (rampLen - 1)) / 255
-                    if (isBizarreIdleGlitchActive) {
-                        index = (index + bizarreAsciiShift) % rampLen
+            if (rowRevealed && srcY < frameLines.size) {
+                val srcLine = frameLines[srcY]
+                if (useGhostBlend) {
+                    val trailCount = trailFrames.size
+                    trailFrames.forEachIndexed { tIdx, prevLines ->
+                        if (srcY < prevLines.size) {
+                            val prevLine = prevLines[srcY]
+                            if (ghostRowBuf.size < effCols) ghostRowBuf = CharArray(effCols)
+                            var hasGhost = false
+                            for (ex in 0 until effCols) {
+                                val srcX = ex * step
+                                val pch = if (srcX < prevLine.length) prevLine[srcX] else ' '
+                                val cch = if (srcX < srcLine.length) srcLine[srcX] else ' '
+                                if (pch != ' ' && cch == ' ') {
+                                    ghostRowBuf[ex] = pch
+                                    hasGhost = true
+                                } else {
+                                    ghostRowBuf[ex] = ' '
+                                }
+                            }
+                            if (hasGhost) {
+                                val ageFactor = (tIdx + 1f) / trailCount.toFloat()
+                                val fade = (1f - frameBlend * 0.72f) * ageFactor
+                                paintGhost.textSize = paintSkull.textSize
+                                paintGhost.color = skullColor
+                                paintGhost.alpha = (fade * 115f).toInt().coerceIn(18, 125)
+                                val ghostShift = (trailCount - tIdx) * 1.4f * (1f - frameBlend * 0.5f)
+                                canvas.drawText(ghostRowBuf, 0, effCols, rowX + ghostShift, posY, paintGhost)
+                            }
+                        }
                     }
-
-                    val constantInterference = if (Random.nextFloat() < 0.22f) 0.72f else 0.94f
-                    val fadeGlitchFactor = if (isModemSoundActive && Random.nextFloat() < 0.7f) 0.15f else 1.0f
-                    val bizarreFadeFactor = if (bizarreInterferenceActive && Random.nextFloat() < 0.45f) 0.0f else 1.0f
-                    val combinedVisibility = initialFadeFactor * constantInterference * fadeGlitchFactor * bizarreFadeFactor
-
-                    if (Random.nextFloat() < combinedVisibility) {
-                        skullRowBuf[x] = asciiRamp[index]
-                        hasSkullChars = true
+                }
+                var hasBody = false
+                val rampLen = asciiRamp.length
+                for (ex in 0 until effCols) {
+                    val srcX = ex * step
+                    val ch = if (srcX < srcLine.length) srcLine[srcX] else ' '
+                    if (ch != ' ') {
+                        val code = ch.code
+                        val baseIdx = if (code in 0..127 && rampLookup[code] > 0) rampLookup[code] else 6
+                        val jitter = nextBounded(5) - 2
+                        val dynIdx = (baseIdx + jitter + (if (bizarreActive) 3 else 0)).coerceIn(1, rampLen - 1)
+                        val talkDrop = talkingOrModem && nextFloat() < 0.18f
+                        val visible = !talkDrop && nextFloat() < 0.90f
+                        if (visible) {
+                            bodyRowBuf[ex] = asciiRamp[dynIdx]
+                            hasBody = true
+                        } else {
+                            bodyRowBuf[ex] = ' '
+                        }
                     } else {
-                        skullRowBuf[x] = ' '
+                        bodyRowBuf[ex] = ' '
                     }
-                } else {
-                    skullRowBuf[x] = ' '
                 }
-            }
-
-            if (hasMatrixChars) {
-                canvas.drawText(matrixRowBuf, 0, cols, rowShiftX, posY, paintText)
-            }
-            if (hasSkullChars) {
-                val activePaint = if (isRowGlitched && useGlitchColor) {
-                    paintGlitch.color = if (Random.nextBoolean()) Color.WHITE else Color.RED
-                    paintGlitch
-                } else if (bizarreInterferenceActive) {
-                    paintGlitch.color = if (Random.nextFloat() < 0.15f) 0xFF00FF41.toInt() else skullColor
-                    paintGlitch
-                } else {
-                    paintSkull
+                if (hasBody) {
+                    val activePaint = if (isRowGlitched && useGlitchColor) {
+                        paintGlitch.color = if ((nextInt32() and 1) == 0) Color.WHITE else Color.RED
+                        paintGlitch
+                    } else if (bizarreActive) {
+                        paintGlitch.color = if (nextFloat() < 0.35f) 0xFF00FF41.toInt() else skullColor
+                        paintGlitch
+                    } else {
+                        paintSkull.alpha = if (useGhostBlend) {
+                            (skullAlpha * (0.68f + 0.32f * frameBlend)).toInt().coerceIn(80, 255)
+                        } else skullAlpha
+                        paintSkull
+                    }
+                    canvas.drawText(bodyRowBuf, 0, effCols, rowX, posY, activePaint)
                 }
-                canvas.drawText(skullRowBuf, 0, cols, rowShiftX, posY, activePaint)
             }
         }
+        canvas.restore()
+
+        paintDancerLabel.textSize = (height / 22f).coerceIn(11f, 18f)
+        val statusStr = when {
+            talking -> "ðŸŽ™ HABLANDO Â· ${clip.name.uppercase()}"
+            dancePlaying -> "â™ª BAILANDO Â· ${clip.name.uppercase()} [${gifFrameIdx + 1}/${clip.frames.size}]"
+            else -> "â—† ${clip.name.uppercase()} [${gifFrameIdx + 1}/${clip.frames.size}]"
+        }
+        canvas.drawText(statusStr, width * 0.5f, height - 6f, paintDancerLabel)
     }
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
         isLoopPosted = false
         handler.removeCallbacks(runnable)
-        buildJob?.cancel()
     }
 }
+

@@ -34,6 +34,7 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.Switch
 import android.widget.TextView
@@ -113,6 +114,16 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     private lateinit var tvLastMessages: TextView
     private lateinit var ttsSwitch: Switch
     private lateinit var micButton: Button
+    private var carplayLink: CarplayLinkClient? = null
+    private lateinit var linkStatusPill: TextView
+    private lateinit var btnHldTheme: Button
+    private lateinit var btnAvatarCtrl: Button
+    private lateinit var asciiBackdrop: AsciiRainBackdropView
+    private val topBarButtons = mutableListOf<Button>()
+    private var asciiDensity = 2
+    private var asciiColorIdx = 0
+    private var asciiZoomIdx = 0
+    private var isHldDark = false
 
     private val timestampFormat = SimpleDateFormat("yyMMdd-HHmmss", Locale.US)
 
@@ -158,10 +169,13 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         val manager = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
         val memory = ActivityManager.MemoryInfo()
         manager.getMemoryInfo(memory)
-        manager.isLowRamDevice || memory.totalMem in 1L..(2L * 1024 * 1024 * 1024)
+        // Activate low-resource profile on 2-4 GB CarPlay head units and low-RAM devices
+        manager.isLowRamDevice ||
+            memory.totalMem in 1L..(4_500_000_000L) ||
+            memory.availMem < 900L * 1024 * 1024
     }
     private val albumArtwork by lazy {
-        AlbumArtwork(applicationContext, maxEdge = if (limitedMemory) 256 else 480)
+        AlbumArtwork(applicationContext, maxEdge = if (limitedMemory) 256 else 420)
     }
     private val factsByTrack = object : android.util.LruCache<android.net.Uri, List<String>>(16) {}
     private val lastFactIndex = object : android.util.LruCache<android.net.Uri, Int>(16) {}
@@ -211,14 +225,31 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         registerBackBlocker()
 
 
-        // Start binding TTS IMMEDIATELY at launch (in parallel with the boot screen) so voice loads way faster!
-        tts = TextToSpeech(applicationContext, this)
+        // Cliente puro de música: sin TTS ni reconocimiento de voz local
+        // (El reconocimiento de voz y la locutora viven en LilyXM7)
 
-        // Show the lightweight Linux boot terminal IMMEDIATELY so CarPlay NEVER renders a black screen
+        kotlinx.coroutines.runBlocking { viewModel.state.load() }
+        isHldDark = viewModel.state.get("hld_dark")?.toBooleanStrictOrNull() ?: false
+        asciiDensity = viewModel.state.get("ascii_density")?.toIntOrNull()?.coerceIn(1, 5) ?: 2
+        asciiColorIdx = viewModel.state.get("ascii_color_idx")?.toIntOrNull()?.coerceIn(0, 4) ?: 0
+        asciiZoomIdx = viewModel.state.get("ascii_zoom_idx")?.toIntOrNull()?.coerceIn(0, 4) ?: 0
+        val savedLogsEnabled = viewModel.state.get("logs_enabled")?.toBooleanStrictOrNull() ?: true
+        MonLogger.ENABLED = savedLogsEnabled
+
         screenContainer = FrameLayout(this).apply {
-            setBackgroundColor(Color.rgb(4, 3, 10))
+            setBackgroundColor(Color.parseColor(if (isHldDark) "#0D0A1A" else "#F2EFFA"))
         }
-        val boot = CyberBootOverlay(this).apply {
+        asciiBackdrop = AsciiRainBackdropView(this).apply {
+            setThemeDark(isHldDark)
+        }
+        screenContainer.addView(
+            asciiBackdrop,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        val boot = CyberBootOverlay(this, isHldDark).apply {
             pushStep(8, "[ 0.05 ] Iniciando Mon + motor de voz...")
             if (MonHome.isDefault(this@Skull)) {
                 addRecoveryButton {
@@ -271,8 +302,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             delay(160L)
 
             finishBootSequence()
-            if (!limitedMemory) preWarmOfflineSpeech()
-            delay(if (limitedMemory) 5_000L else 1_000L)
+            delay(if (limitedMemory) 4_000L else 1_000L)
             DriveSyncJob.registerNetworkObserver(applicationContext)
             DriveSyncJob.start(applicationContext)
         }
@@ -281,8 +311,13 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     private fun preWarmOfflineSpeech() {
         if (offlineWarmupJob?.isActive == true) return
         offlineWarmupJob = lifecycleScope.launch(Dispatchers.IO) {
-            runCatching { AutomaticWork.tryRun(applicationContext) { OfflineMonSpeech(applicationContext).warmUp() } }
-                .onFailure { MonLogger.w(TAG, "Warmup de voz offline omitido: ${it.message}") }
+            runCatching {
+                AutomaticWork.tryRun(applicationContext) {
+                    val offline = OfflineMonSpeech(applicationContext)
+                    // On <=4GB CarPlay units only unpack the zip to disk (0 MB native RAM until HABLAR is tapped)
+                    if (limitedMemory) offline.unpackOnly() else offline.warmUp()
+                }
+            }.onFailure { MonLogger.w(TAG, "Warmup de voz offline omitido: ${it.message}") }
         }
     }
 
@@ -305,11 +340,14 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         // Right panel keeps pure Matrix avatar background (album art lives in the left panel!)
         matrixView = MatrixSkullView(this).apply {
             id = View.generateViewId()
+            alpha = 0f // Inicia en el celular; aparece aquí al conectarse o tras 15 min sin enlace
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
-            frameIntervalMillis = if (limitedMemory) 165L else 105L
+            frameIntervalMillis = if (limitedMemory) 75L else 55L
+            maxCols = if (limitedMemory) 56 else 78
+            maxRows = if (limitedMemory) 36 else 52
             setCharacterSizePx(if (limitedMemory) 36f else 32f)
             minWaitSeconds = 0.5f
             maxWaitSeconds = 0.95f
@@ -323,26 +361,11 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             )
         }
 
-        // Cyberpunk Hablar button -> placed in the LEFT panel (Mp3Panel)
+        // Modo cliente puro: oculta micrófono local
         micButton = Button(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dpToPx(52)
-            )
-            text = "HABLAR"
-            contentDescription = "Hablar con Alice"
-            isAllCaps = false
-            textSize = 16f
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            setTextColor(Color.WHITE)
-            val micIcon = ContextCompat.getDrawable(this@Skull, R.drawable.ic_mic_mon)
-            setCompoundDrawablesWithIntrinsicBounds(micIcon, null, null, null)
-            compoundDrawablePadding = dpToPx(8)
-            gravity = Gravity.CENTER
-            setPadding(dpToPx(12), dpToPx(6), dpToPx(12), dpToPx(6))
-            setOnClickListener { handleHablarClick() }
+            visibility = View.GONE
+            setOnClickListener { }
         }
-        styleMicButton(MicVisualState.IDLE)
 
         val music = viewModel.music
 
@@ -374,14 +397,14 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         dialogueBox = MatrixDialogueBox(this).apply {
             skullView = matrixView
+            visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT
             ).apply {
                 gravity = Gravity.TOP
             }
-            typingVolume = 0.12f
-            startDialogue(listOf("Alice en línea. Iniciando enlace con Drive..."))
+            typingVolume = 0f
             onDialogueFinished = {}
         }
 
@@ -398,61 +421,87 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         val topControlsLayout = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+        }
+        val topControlsScroll = HorizontalScrollView(this).apply {
+            isFillViewport = true
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply {
-                setMargins(dpToPx(6), 0, dpToPx(6), dpToPx(6))
+                setMargins(dpToPx(4), 0, dpToPx(4), dpToPx(4))
             }
-            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            addView(
+                topControlsLayout,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.END
+                )
+            )
         }
 
-        val savedVoiceState = viewModel.state.bool("voice_enabled", true)
+        val savedVoiceState = false
 
         ttsSwitch = Switch(this).apply {
-            text = "VOZ DE ALICE"
-            setTextColor(Color.rgb(0, 240, 255))
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            isChecked = savedVoiceState
-            thumbTintList = ColorStateList.valueOf(Color.rgb(255, 42, 133))
-            trackTintList = ColorStateList.valueOf(Color.rgb(70, 22, 110))
+            visibility = View.GONE
+            isChecked = false
+        }
+        isHldDark = viewModel.state.bool("hld_dark", false)
+        val footerCyan = Color.rgb(0, 151, 167)
+        val footerPurple = Color.rgb(181, 55, 242)
+        val footerPink = Color.rgb(224, 30, 99)
+
+        linkStatusPill = TextView(this).apply {
+            text = "● BUSCANDO LILYXM7..."
             textSize = 11.5f
-            setOnCheckedChangeListener { _, isChecked ->
-                viewModel.state.put("voice_enabled", isChecked.toString())
+            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dpToPx(10), 0, dpToPx(10), 0)
+            minHeight = dpToPx(44)
+        }
+        btnAvatarCtrl = monButton(this, "🎭", "Controles de densidad/color/zoom del Avatar", footerPink) {
+            showAvatarControlsDialog()
+        }
+        btnHldTheme = monButton(this, if (isHldDark) "☀ LIGHT" else "☾ DARK", "Cambiar tema Light/Dark", footerCyan) {
+            isHldDark = !isHldDark
+            viewModel.state.put("hld_dark", isHldDark.toString())
+            applyHldTheme(rootLayout)
+        }
+        val btnIp = monButton(this, "⚙ IP", "Configurar IP de LilyXM7", footerPink) {
+            showHostIpDialog()
+        }
+        val btnLogs = monButton(this, "📋 LOGS", "Ver logs de enlace", footerCyan) {
+            showLinkLogsDialog()
+        }
+        val btnCarplayLab = monButton(this, "🧪", "Lab de Travesuras CarPlay", footerPink) {
+            showCarplayMischiefLabDialog()
+        }
+        val btnHome = monButton(this, "INICIO ANDROID", "Configurar Mon como inicio de Android", footerPurple) {
+            allowTemporaryExternalIntent = true
+            if (MonHome.isDefault(this)) {
+                MonHome.disableHome(this)
+            } else {
+                MonHome.setHomeEnabled(this, true)
+                runCatching { chooseHome.launch(MonHome.chooseHomeIntent(this)) }.onFailure {
+                    allowTemporaryExternalIntent = false
+                    MonHome.setHomeEnabled(this, false)
+                    dialogueBox.startDialogue(listOf("No pude abrir la selección de inicio de Android."))
+                }
             }
         }
-        val footerCyan = Color.rgb(0, 240, 255)
-        val footerPurple = Color.rgb(181, 55, 242)
-        val footerPink = Color.rgb(255, 42, 133)
-        val footerButtons = listOf(
-            monButton(this, "INICIO ANDROID", "Configurar Mon como inicio de Android", footerPurple) {
-                allowTemporaryExternalIntent = true
-                if (MonHome.isDefault(this)) {
-                    MonHome.disableHome(this)
-                } else {
-                    MonHome.setHomeEnabled(this, true)
-                    runCatching { chooseHome.launch(MonHome.chooseHomeIntent(this)) }.onFailure {
-                        allowTemporaryExternalIntent = false
-                        MonHome.setHomeEnabled(this, false)
-                        dialogueBox.startDialogue(listOf("No pude abrir la selección de inicio de Android."))
-                    }
-                }
-            },
-            monButton(this, "ELEGIR VOZ", "Elegir voz", footerCyan, ::showVoicePicker),
-            monButton(this, "ESCRIBIR", "Escribir", footerPurple) {
-                val open = messageBar.visibility != View.VISIBLE
-                messageBar.visibility = if (open) View.VISIBLE else View.GONE
-                if (open) {
-                    etUserInput.requestFocus()
-                    etUserInput.post {
-                        val keyboard = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-                        keyboard.showSoftInput(etUserInput, InputMethodManager.SHOW_IMPLICIT)
-                    }
-                } else {
-                    hideKeyboard()
-                }
-            }
+        topControlsLayout.addView(
+            linkStatusPill,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dpToPx(44)
+            ).apply { marginEnd = dpToPx(6) }
         )
+        val footerButtons = listOf(btnAvatarCtrl, btnHldTheme, btnIp, btnLogs, btnCarplayLab, btnHome)
+        topBarButtons.clear()
+        topBarButtons.addAll(footerButtons)
         footerButtons.forEach { button ->
             button.setPadding(dpToPx(9), 0, dpToPx(9), 0)
             topControlsLayout.addView(
@@ -463,12 +512,8 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 ).apply { marginEnd = dpToPx(6) }
             )
         }
-        ttsSwitch.apply {
-            background = monControlBackground(this@Skull, footerPink)
-            setPadding(dpToPx(8), 0, dpToPx(8), 0)
-            minHeight = dpToPx(44)
-        }
-        topControlsLayout.addView(ttsSwitch)
+        applyHldTheme(rootLayout)
+        startCarplayLink(music)
 
         // Larger, high-contrast cyberpunk terminal card for the user's messages so they're clearly legible!
         tvLastMessages = TextView(this).apply {
@@ -559,9 +604,11 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         messageBar = inputContainer
         inputContainer.addView(etUserInput)
         inputContainer.addView(sendButton)
+        inputContainer.visibility = View.GONE
+        tvLastMessages.visibility = View.GONE
 
         bottomWrapper.addView(tvLastMessages)
-        bottomWrapper.addView(topControlsLayout)
+        bottomWrapper.addView(topControlsScroll)
         bottomWrapper.addView(inputContainer)
 
         HardwareKeyboardHelper.setupHardwareKeyboard(
@@ -574,50 +621,114 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         rootLayout.addView(dialogueBox)
         rootLayout.addView(bottomWrapper)
 
+        fun applyResponsiveGeometry(totalW: Int, totalH: Int) {
+            if (totalW <= 0 || totalH <= 0) return
+            val wDp = (totalW / density).toInt()
+            val hDp = (totalH / density).toInt()
+            val wide = totalW > totalH
+            isWideLayout = wide
+
+            val panelW = if (wide) {
+                val fraction = if (wDp < 700) 0.42f else 0.36f
+                val minW = dpToPx(if (wDp < 600) 200 else 230)
+                val maxW = (totalW * 0.45f).toInt().coerceAtLeast(minW)
+                (totalW * fraction).toInt().coerceIn(minW, maxW)
+            } else {
+                totalW
+            }
+            val panelWDp = (panelW / density).toInt()
+            val panelHDp = if (wide) hDp else (hDp * if (hDp < 720) 0.56f else 0.52f).toInt()
+            val avatarWDp = if (wide) (wDp - panelWDp) else wDp
+            val avatarHDp = if (wide) hDp else (hDp - panelHDp)
+
+            dashboard.orientation = if (wide) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+            if (wide) {
+                if (dashboard.getChildAt(0) !== musicPanel) rootLayout.bringToFront()
+                musicPanel.layoutParams = LinearLayout.LayoutParams(panelW, LinearLayout.LayoutParams.MATCH_PARENT)
+                rootLayout.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+            } else {
+                if (dashboard.getChildAt(0) !== rootLayout) musicPanel.bringToFront()
+                val avatarWeight = if (hDp < 720) 0.44f else 0.48f
+                rootLayout.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, avatarWeight)
+                musicPanel.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f - avatarWeight)
+            }
+
+            // Responsive sizing inside the left/bottom music panel
+            musicPanel.applyResponsiveLayout(panelWDp, panelHDp, wide)
+
+            // Responsive sizing inside the right/top avatar & chat panel
+            val compactAvatar = avatarHDp < 360 || avatarWDp < 420
+            dialogueBox.setCompact(compactAvatar)
+
+            val compactFooter = avatarWDp < 450
+            val footerH = dpToPx(if (compactFooter) 36 else 44)
+            val footerPad = dpToPx(if (compactFooter) 6 else 9)
+            val footerText = if (compactFooter) 10.5f else 11.5f
+            btnHome.text = if (compactFooter) "INICIO" else "INICIO ANDROID"
+            footerButtons.forEach { btn ->
+                btn.textSize = footerText
+                btn.setPadding(footerPad, 0, footerPad, 0)
+                (btn.layoutParams as? LinearLayout.LayoutParams)?.apply {
+                    height = footerH
+                    marginEnd = dpToPx(if (compactFooter) 4 else 6)
+                }
+            }
+            ttsSwitch.textSize = footerText
+            ttsSwitch.minHeight = footerH
+            ttsSwitch.setPadding(dpToPx(if (compactFooter) 6 else 8), 0, dpToPx(if (compactFooter) 6 else 8), 0)
+
+            // Scale user message card and bottom wrapper margins cleanly for small screens vs CarPlay
+            tvLastMessages.textSize = if (compactAvatar) 13.5f else 16.5f
+            tvLastMessages.setPadding(
+                dpToPx(if (compactAvatar) 8 else 12),
+                dpToPx(if (compactAvatar) 5 else 8),
+                dpToPx(if (compactAvatar) 8 else 12),
+                dpToPx(if (compactAvatar) 5 else 8)
+            )
+            (bottomWrapper.layoutParams as? FrameLayout.LayoutParams)?.setMargins(
+                dpToPx(if (compactAvatar) 6 else 12),
+                0,
+                dpToPx(if (compactAvatar) 6 else 12),
+                dpToPx(if (compactAvatar) 6 else 12)
+            )
+
+            // Scale Matrix ASCII glyph size proportionally so the avatar looks crisp on phones AND CarPlay
+            val minAvatarPx = minOf(
+                (avatarWDp * density),
+                (avatarHDp * density)
+            )
+            val maxChar = if (limitedMemory) 36f else 32f
+            val idealChar = (minAvatarPx / 14f).coerceIn(18f, maxChar)
+            matrixView.setCharacterSizePx(idealChar)
+        }
+
         if (isWideLayout) {
             dashboard.addView(musicPanel, LinearLayout.LayoutParams(initialPanelW, LinearLayout.LayoutParams.MATCH_PARENT))
             dashboard.addView(rootLayout, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
         } else {
-            dashboard.addView(rootLayout, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 0.52f))
-            dashboard.addView(musicPanel, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 0.48f))
+            dashboard.addView(rootLayout, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 0.45f))
+            dashboard.addView(musicPanel, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 0.55f))
         }
+        applyResponsiveGeometry(screenW, screenH)
 
-        var previousPanelWidth = if (isWideLayout) initialPanelW else 0
+        var lastMeasuredW = screenW
+        var lastMeasuredH = screenH
         dashboard.addOnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
             val width = right - left
             val height = bottom - top
             if (width <= 0 || height <= 0) return@addOnLayoutChangeListener
-            val wide = width > height
-            val panelWidth = if (wide) {
-                (width * 0.36f).toInt().coerceIn(dpToPx(220), (width * 0.44f).toInt().coerceAtLeast(dpToPx(220)))
-            } else {
-                0
-            }
-            if (panelWidth != previousPanelWidth || wide != isWideLayout) {
-                previousPanelWidth = panelWidth
-                isWideLayout = wide
-                dashboard.post {
-                    dashboard.orientation = if (wide) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
-                    if (wide) {
-                        if (dashboard.getChildAt(0) !== musicPanel) {
-                            rootLayout.bringToFront()
-                        }
-                        musicPanel.layoutParams = LinearLayout.LayoutParams(panelWidth, LinearLayout.LayoutParams.MATCH_PARENT)
-                        rootLayout.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
-                    } else {
-                        if (dashboard.getChildAt(0) !== rootLayout) {
-                            musicPanel.bringToFront()
-                        }
-                        rootLayout.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 0.52f)
-                        musicPanel.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 0.48f)
-                    }
-                }
+            if (width != lastMeasuredW || height != lastMeasuredH) {
+                lastMeasuredW = width
+                lastMeasuredH = height
+                dashboard.post { applyResponsiveGeometry(width, height) }
             }
         }
 
+        // Respect camera notches (displayCutout) on phones while staying 100% edge-to-edge on CarPlay!
         ViewCompat.setOnApplyWindowInsetsListener(dashboard) { _, insets ->
+            val cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
-            dashboard.setPadding(0, 0, 0, ime)
+            dashboard.setPadding(cutout.left, cutout.top, cutout.right, maxOf(cutout.bottom, ime))
             if (!isWideLayout) {
                 musicPanel.visibility = if (insets.isVisible(WindowInsetsCompat.Type.ime())) View.GONE else View.VISIBLE
             } else {
@@ -671,6 +782,12 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             clearTrackArtwork()
             return
         }
+        if (carplayLink?.isLinkConnected() == true) {
+            artworkTrack = uri
+            artworkJob?.cancel()
+            artworkJob = null
+            return
+        }
         if (uri == artworkTrack) return
 
         artworkTrack = uri
@@ -722,6 +839,14 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             matrixView.setAnimationRunning(true)
             musicPanel.setPanelActive(true)
             refreshArtwork(musicPanel)
+        }
+        if (isTtsReady) {
+            pendingStartupSpeech?.let { queued ->
+                pendingStartupSpeech = null
+                if (!isFinishing && !isDestroyed) {
+                    speakGirlVoice(queued, releaseInputOnDone = false)
+                }
+            }
         }
         startBulletins()
         startTrackFacts()
@@ -1206,8 +1331,9 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         initializeSpeechRecognizer()
         val recognizer = speechRecognizer
         hideKeyboard()
-        // Duck music first, then stop any active TTS so music never blasts into the mic
+        // Duck music first, pause Matrix CPU loop while mic is active, and stop TTS
         viewModel.music.setMicDucking(true)
+        if (::matrixView.isInitialized) matrixView.setAnimationRunning(false)
         tts?.stop()
         finishUtterance(activeUtteranceId)
 
@@ -1245,7 +1371,8 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             try {
                 val text = withContext(Dispatchers.IO) {
                     OfflineMonSpeech(applicationContext).listen(
-                        retainModel = !limitedMemory,
+                        // Keep Vosk model warm briefly (auto-unloads after 90s idle or onStop/low-RAM)
+                        retainModel = true,
                         onReady = {
                             runOnUiThread {
                                 if (isListening) onMicReadyForUser()
@@ -1305,6 +1432,9 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         isListening = false
         releaseSpeechRecognizer()
         viewModel.music.setMicDucking(false)
+        if (isAppInForeground && isBootComplete && ::matrixView.isInitialized) {
+            matrixView.setAnimationRunning(true)
+        }
         styleMicButton(if (isAiBusy) MicVisualState.BUSY else MicVisualState.IDLE)
         if (::etUserInput.isInitialized) {
             etUserInput.hint = "Escribe un mensaje..."
@@ -1319,9 +1449,10 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             return
         }
         val engine = tts ?: return
+        // Use USAGE_MEDIA (same audio channel as MP3 player) so CarPlay head units never route TTS to a muted assistant bus
         engine.setAudioAttributes(
             AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                .setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                 .build()
         )
@@ -1336,51 +1467,101 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             return
         }
 
-        // Scan & sort hundreds of TTS voices OFF the main thread so startup never stutters!
+        // Scan & sort installed TTS voices OFF the main thread so startup never stutters!
         lifecycleScope.launch(Dispatchers.Default) {
+            viewModel.state.load()
             val allSpanish = querySpanishVoices(engine)
             val savedName = viewModel.state.get("selected_voice")
-            val chosen = allSpanish.firstOrNull { it.name == savedName }
+            val chosen = allSpanish.firstOrNull { it.name == savedName && isVoiceInstalled(it) }
                 ?: pickBestFemaleSpanishVoice(allSpanish)
 
             withContext(Dispatchers.Main) {
                 cachedSpanishVoices = allSpanish
                 val explicitFemale = chosen != null && isIdentifiedFemale(chosen)
+                var voiceApplied = false
                 if (chosen != null) {
-                    runCatching { engine.voice = chosen }
-                    MonLogger.i(TAG, "TTS voz seleccionada: ${chosen.name} (local=${!chosen.isNetworkConnectionRequired}, female=$explicitFemale)")
+                    voiceApplied = runCatching { engine.setVoice(chosen) == TextToSpeech.SUCCESS }.getOrDefault(false)
+                    MonLogger.i(TAG, "TTS voz seleccionada: ${chosen.name} (aplicada=$voiceApplied, local=${!chosen.isNetworkConnectionRequired}, female=$explicitFemale)")
                 }
-                engine.setPitch(1.0f)
-                engine.setSpeechRate(0.95f)
+                if (!voiceApplied) {
+                    // Fallback cleanly to default Spanish language voice if setVoice rejected the voice
+                    var langRes = engine.setLanguage(Locale("es", "MX"))
+                    if (langRes < TextToSpeech.LANG_AVAILABLE) langRes = engine.setLanguage(Locale("es"))
+                    MonLogger.i(TAG, "TTS usando idioma por defecto (res=$langRes)")
+                }
+                engine.setPitch(if (explicitFemale && voiceApplied) 1.04f else 1.16f)
+                engine.setSpeechRate(0.98f)
 
                 engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(utteranceId: String?) {}
+                    override fun onStart(utteranceId: String?) {
+                        MonLogger.d("AliceVoz", "TTS onStart: $utteranceId")
+                    }
                     override fun onDone(utteranceId: String?) = runOnUiThread { finishUtterance(utteranceId) }
                     override fun onStop(utteranceId: String?, interrupted: Boolean) =
                         runOnUiThread { finishUtterance(utteranceId) }
                     @Deprecated("Deprecated in Java")
-                    override fun onError(utteranceId: String?) = runOnUiThread { finishUtterance(utteranceId) }
+                    override fun onError(utteranceId: String?) {
+                        MonLogger.e("AliceVoz", "TTS onError: $utteranceId")
+                        runOnUiThread { handleTtsError(utteranceId) }
+                    }
+                    override fun onError(utteranceId: String?, errorCode: Int) {
+                        MonLogger.e("AliceVoz", "TTS onError: $utteranceId code=$errorCode")
+                        runOnUiThread { handleTtsError(utteranceId) }
+                    }
                 })
 
                 isTtsReady = true
-                // Warm up the TTS synthesis pipeline immediately with 1ms silence so the first real phrase starts faster
-                runCatching { engine.playSilentUtterance(1L, TextToSpeech.QUEUE_ADD, "mon-warmup") }
 
-                pendingStartupSpeech?.let { queued ->
-                    pendingStartupSpeech = null
-                    if (!isFinishing && !isDestroyed) {
-                        speakGirlVoice(queued, releaseInputOnDone = false)
+                if (::ttsSwitch.isInitialized) {
+                    pendingStartupSpeech?.let { queued ->
+                        pendingStartupSpeech = null
+                        if (!isFinishing && !isDestroyed) {
+                            speakGirlVoice(queued, releaseInputOnDone = false)
+                        }
                     }
                 }
             }
         }
     }
 
+    private var lastSpokenText: String? = null
+    private var retriedTtsOnce = false
+
+    private fun handleTtsError(utteranceId: String?) {
+        val textToRetry = lastSpokenText
+        if (utteranceId != null && utteranceId == activeUtteranceId && !retriedTtsOnce && !textToRetry.isNullOrBlank()) {
+            retriedTtsOnce = true
+            val engine = tts
+            if (engine != null) {
+                MonLogger.w("AliceVoz", "Reintentando TTS con idioma base es-MX tras error")
+                var res = engine.setLanguage(Locale("es", "MX"))
+                if (res < TextToSpeech.LANG_AVAILABLE) res = engine.setLanguage(Locale("es"))
+                val retryId = "mon-${++utteranceCounter}"
+                activeUtteranceId = retryId
+                val params = Bundle().apply {
+                    putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, viewModel.music.voiceVolumeGain)
+                }
+                if (engine.speak(textToRetry, TextToSpeech.QUEUE_FLUSH, params, retryId) == TextToSpeech.SUCCESS) {
+                    return
+                }
+            }
+        }
+        finishUtterance(utteranceId)
+    }
+
+    private fun isVoiceInstalled(voice: Voice): Boolean {
+        val features = runCatching { voice.features }.getOrNull().orEmpty()
+        return features.none {
+            it.equals(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED, ignoreCase = true) ||
+                it.contains("notInstalled", ignoreCase = true)
+        }
+    }
+
     private fun querySpanishVoices(engine: TextToSpeech): List<Voice> =
         runCatching { engine.voices }.getOrNull().orEmpty()
-            .filter { it.locale?.language.equals("es", ignoreCase = true) }
+            .filter { it.locale?.language.equals("es", ignoreCase = true) && isVoiceInstalled(it) }
             .sortedWith(
-                compareBy<Voice> { it.isNetworkConnectionRequired } // Local voices FIRST (instant, zero network lag!)
+                compareBy<Voice> { it.isNetworkConnectionRequired } // Local installed voices FIRST!
                     .thenByDescending { isIdentifiedFemale(it) }
                     .thenBy { isIdentifiedMale(it) }
                     .thenByDescending { it.locale.country.equals("MX", ignoreCase = true) }
@@ -1507,35 +1688,542 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun speakGirlVoice(text: String, releaseInputOnDone: Boolean) {
         if (::dialogueBox.isInitialized) dialogueBox.stopModemSoundLoop()
-        if (!::ttsSwitch.isInitialized || !ttsSwitch.isChecked) {
-            if (releaseInputOnDone) {
-                runOnUiThread {
-                    isAiBusy = false
-                    setInputState(true)
+        if (releaseInputOnDone) {
+            runOnUiThread {
+                isAiBusy = false
+                setInputState(true)
+            }
+        }
+    }
+
+    private val avatarFallbackRunnable = Runnable {
+        if (carplayLink?.isLinkConnected() != true && ::matrixView.isInitialized && matrixView.alpha < 0.5f) {
+            matrixView.alpha = 1f
+            matrixView.replayMaterialize()
+            if (::dialogueBox.isInitialized) {
+                dialogueBox.startDialogue(listOf("Pasaron 15 minutos sin enlace con tu celular... ¡ni modo, ya aparecí directo en el CarPlay!"))
+            }
+        }
+    }
+
+    private fun startCarplayLink(music: LocalMp3Player) {
+        carplayLink?.stop()
+        uiHandler.removeCallbacks(avatarFallbackRunnable)
+        uiHandler.postDelayed(avatarFallbackRunnable, 15 * 60_000L)
+        val appVer = runCatching { packageManager.getPackageInfo(packageName, 0).versionName ?: "2.12.0" }
+            .getOrDefault("2.12.0")
+        val link = CarplayLinkClient(
+            context = applicationContext,
+            state = viewModel.state,
+            music = music,
+            onStatusChange = { isConn, label ->
+                if (isConn) {
+                    uiHandler.removeCallbacks(avatarFallbackRunnable)
+                }
+                if (::musicPanel.isInitialized) {
+                    musicPanel.setVisualizerRemoteOff(isConn)
+                }
+                if (::linkStatusPill.isInitialized) {
+                    linkStatusPill.text = "● $label · v$appVer"
+                    val accent = if (isConn) {
+                        Color.parseColor(if (isHldDark) "#39E5B6" else "#0A9C6D")
+                    } else {
+                        Color.parseColor(if (isHldDark) "#FF2A6D" else "#E01E63")
+                    }
+                    linkStatusPill.setTextColor(accent)
+                }
+            },
+            onRemoteSpeech = { active, spokenText ->
+                if (::matrixView.isInitialized) {
+                    matrixView.setTalking(active)
+                    matrixView.setModemSoundActive(active)
+                }
+                if (active && !spokenText.isNullOrBlank() && ::dialogueBox.isInitialized) {
+                    dialogueBox.startDialogue(listOf(spokenText))
+                }
+            },
+            onThemeSync = { dark ->
+                isHldDark = dark
+                viewModel.state.put("hld_dark", dark.toString())
+                if (::dashboard.isInitialized) {
+                    val rf = dashboard.getChildAt(if (isWideLayout) 1 else 0) as? FrameLayout
+                    if (rf != null) applyHldTheme(rf)
+                }
+            },
+            onRemoteArtwork = { bmp ->
+                if (::musicPanel.isInitialized) {
+                    musicPanel.setArtwork(bmp)
+                }
+                if (::asciiBackdrop.isInitialized) {
+                    asciiBackdrop.setAlbumCover(bmp)
+                }
+            },
+            onAvatarVisible = { visible ->
+                if (::matrixView.isInitialized) {
+                    if (!visible) {
+                        val byePhrases = arrayOf(
+                            "Me paso al Galaxy Ultra un rato, ahorita regreso...",
+                            "Ahí vengo, voy a invadir tu celular un momento.",
+                            "Dejo el estéreo solo un ratito, me voy al escáner."
+                        )
+                        if (::dialogueBox.isInitialized) {
+                            dialogueBox.startDialogue(listOf(byePhrases[(System.currentTimeMillis() % byePhrases.size).toInt()]))
+                        }
+                        matrixView.playDematerialize {
+                            matrixView.alpha = 0f
+                        }
+                    } else {
+                        matrixView.alpha = 1f
+                        matrixView.replayMaterialize()
+                        val backPhrases = arrayOf(
+                            "¡Ya regresé al CarPlay! ¿Qué rola sigue?",
+                            "De vuelta en el estéreo. ¡Todo al cien!",
+                            "Aquí estoy otra vez en cabina, ¿qué ponemos?"
+                        )
+                        if (::dialogueBox.isInitialized) {
+                            dialogueBox.startDialogue(listOf(backPhrases[(System.currentTimeMillis() % backPhrases.size).toInt()]))
+                        }
+                    }
+                }
+            },
+            onLocalAudioEnergy = { energy ->
+                if (::matrixView.isInitialized) {
+                    matrixView.updateAudioEnergy(energy)
+                }
+            },
+            onAllowedDances = { allowed ->
+                if (::matrixView.isInitialized) {
+                    matrixView.setAllowedDances(allowed)
+                }
+            },
+            onRemoteMischief = { effect, text ->
+                triggerCarplayMischief(effect, text)
+            }
+        )
+        carplayLink = link
+        link.setLogsEnabled(MonLogger.ENABLED)
+        val prevOnChange = music.onChange
+        music.onChange = {
+            prevOnChange?.invoke()
+            if (::matrixView.isInitialized) {
+                matrixView.setMusicDance(music.isActive, music.currentGenre)
+            }
+            if (::asciiBackdrop.isInitialized) {
+                asciiBackdrop.setMusicState(music.isActive, music.currentTitle ?: "")
+            }
+            link.sendTracksSnapshot()
+            link.sendStateSnapshot()
+        }
+        link.start()
+    }
+
+    private fun applyHldTheme(rootLayout: FrameLayout) {
+        val bg = Color.parseColor(if (isHldDark) "#0D0A1A" else "#F2EFFA")
+        val card = Color.parseColor(if (isHldDark) "#141028" else "#FFFFFF")
+        val border = Color.parseColor(if (isHldDark) "#2C244F" else "#CFC6E6")
+        val text = Color.parseColor(if (isDarkText()) "#F0EDFF" else "#19142C")
+        if (::screenContainer.isInitialized) screenContainer.setBackgroundColor(bg)
+        if (::asciiBackdrop.isInitialized) asciiBackdrop.setThemeDark(isHldDark)
+        if (::dashboard.isInitialized) dashboard.setBackgroundColor(Color.TRANSPARENT)
+        rootLayout.setBackgroundColor(Color.TRANSPARENT)
+        if (::matrixView.isInitialized) {
+            applyAvatarPalette()
+            matrixView.setAsciiDensity(asciiDensity)
+            val zoomVals = floatArrayOf(0f, 1.0f, 1.45f, 1.85f, 2.25f)
+            matrixView.setZoomLevel(zoomVals[asciiZoomIdx])
+        }
+        if (::musicPanel.isInitialized) musicPanel.setHldTheme(isHldDark)
+        if (::btnHldTheme.isInitialized) {
+            btnHldTheme.text = if (isHldDark) "☀ LIGHT" else "☾ DARK"
+        }
+        val d = resources.displayMetrics.density
+        for (b in topBarButtons) {
+            b.background = GradientDrawable().apply {
+                setColor(card)
+                setStroke(d.toInt().coerceAtLeast(1), border)
+                cornerRadius = 0f
+            }
+            b.setTextColor(text)
+        }
+        if (::linkStatusPill.isInitialized) {
+            linkStatusPill.background = GradientDrawable().apply {
+                setColor(card)
+                setStroke(d.toInt().coerceAtLeast(1), border)
+                cornerRadius = 0f
+            }
+            linkStatusPill.setTextColor(text)
+        }
+    }
+
+    private fun isDarkText(): Boolean = isHldDark
+
+    private fun applyAvatarPalette() {
+        if (!::matrixView.isInitialized) return
+        when (asciiColorIdx) {
+            1 -> matrixView.setCustomPalette(if (isHldDark) "#00FF41" else "#007F24", if (isHldDark) "#008F11" else "#00A82D", isHldDark)
+            2 -> matrixView.setCustomPalette(if (isHldDark) "#FF2A6D" else "#B80D48", if (isHldDark) "#8A2BE2" else "#9333EA", isHldDark)
+            3 -> matrixView.setCustomPalette(if (isHldDark) "#2DE2E6" else "#007B8A", if (isHldDark) "#0575E6" else "#0097A7", isHldDark)
+            4 -> matrixView.setCustomPalette(if (isHldDark) "#FFB000" else "#A66300", if (isHldDark) "#9E6A03" else "#C98A00", isHldDark)
+            else -> matrixView.setCustomPalette(null, null, isHldDark)
+        }
+    }
+
+    private fun showAvatarControlsDialog() {
+        val colorNames = arrayOf("AUTO", "MATRIX", "MAGENTA", "CYAN", "ÁMBAR")
+        val zoomVals = floatArrayOf(0f, 1.0f, 1.45f, 1.85f, 2.25f)
+        val zoomNames = arrayOf("AUTO", "1.0x", "1.4x", "1.8x", "2.2x")
+        val d = resources.displayMetrics.density
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((16 * d).toInt(), (12 * d).toInt(), (16 * d).toInt(), (8 * d).toInt())
+        }
+        val lbl = TextView(this).apply {
+            text = "Densidad ASCII: $asciiDensity / 5"
+            textSize = 14f
+        }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, (8 * d).toInt(), 0, (8 * d).toInt())
+        }
+        val btnLess = Button(this).apply {
+            text = "[-]"
+            setOnClickListener {
+                asciiDensity = (asciiDensity - 1).coerceAtLeast(1)
+                viewModel.state.put("ascii_density", asciiDensity.toString())
+                matrixView.setAsciiDensity(asciiDensity)
+                lbl.text = "Densidad ASCII: $asciiDensity / 5"
+            }
+        }
+        val btnMore = Button(this).apply {
+            text = "[+]"
+            setOnClickListener {
+                asciiDensity = (asciiDensity + 1).coerceAtMost(5)
+                viewModel.state.put("ascii_density", asciiDensity.toString())
+                matrixView.setAsciiDensity(asciiDensity)
+                lbl.text = "Densidad ASCII: $asciiDensity / 5"
+            }
+        }
+        val btnColor = Button(this).apply {
+            text = "Color: ${colorNames[asciiColorIdx]}"
+            setOnClickListener {
+                asciiColorIdx = (asciiColorIdx + 1) % colorNames.size
+                viewModel.state.put("ascii_color_idx", asciiColorIdx.toString())
+                text = "Color: ${colorNames[asciiColorIdx]}"
+                applyAvatarPalette()
+            }
+        }
+        val btnZoom = Button(this).apply {
+            text = "Zoom: ${zoomNames[asciiZoomIdx]}"
+            setOnClickListener {
+                asciiZoomIdx = (asciiZoomIdx + 1) % zoomVals.size
+                viewModel.state.put("ascii_zoom_idx", asciiZoomIdx.toString())
+                text = "Zoom: ${zoomNames[asciiZoomIdx]}"
+                matrixView.setZoomLevel(zoomVals[asciiZoomIdx])
+            }
+        }
+        row.addView(btnLess)
+        row.addView(btnMore)
+        box.addView(lbl)
+        box.addView(row)
+        box.addView(btnColor)
+        box.addView(btnZoom)
+        android.app.AlertDialog.Builder(this)
+            .setTitle("🎭 Controles Avatar CarPlay")
+            .setView(box)
+            .setNegativeButton("Cerrar", null)
+            .show()
+    }
+
+    private fun triggerCarplayMischief(effect: String, text: String?) {
+        runCatching {
+            if (::dialogueBox.isInitialized && !text.isNullOrBlank()) {
+                dialogueBox.startDialogue(listOf(text))
+            }
+            when (effect) {
+                "CARPLAY_GLITCH" -> {
+                    if (::matrixView.isInitialized) {
+                        matrixView.setModemSoundActive(true)
+                        uiHandler.postDelayed({ matrixView.setModemSoundActive(false) }, 2400L)
+                    }
+                    if (::asciiBackdrop.isInitialized) {
+                        val prev = asciiBackdrop.alpha
+                        asciiBackdrop.animate().alpha(0.95f).setDuration(200L).start()
+                        uiHandler.postDelayed({ asciiBackdrop.animate().alpha(prev).setDuration(450L).start() }, 2200L)
+                    }
+                    val offsets = floatArrayOf(-26f, 24f, -18f, 16f, -10f, 8f, 0f)
+                    offsets.forEachIndexed { idx, x ->
+                        uiHandler.postDelayed({
+                            if (::musicPanel.isInitialized) musicPanel.animate().translationX(x).setDuration(75L).start()
+                            if (::matrixView.isInitialized) matrixView.animate().translationX(-x).setDuration(75L).start()
+                        }, idx * 80L)
+                    }
+                }
+                "CARPLAY_PULSE" -> {
+                    if (::matrixView.isInitialized) {
+                        matrixView.animate().scaleX(1.14f).scaleY(1.14f).setDuration(220L).withEndAction {
+                            matrixView.animate().scaleX(0.94f).scaleY(0.94f).setDuration(180L).withEndAction {
+                                matrixView.animate().scaleX(1f).scaleY(1f).setDuration(260L).start()
+                            }.start()
+                        }.start()
+                    }
+                    if (::musicPanel.isInitialized) {
+                        musicPanel.animate().scaleX(1.04f).scaleY(1.04f).setDuration(220L).withEndAction {
+                            musicPanel.animate().scaleX(1f).scaleY(1f).setDuration(260L).start()
+                        }.start()
+                    }
+                }
+                "CARPLAY_COLOR_FLASH" -> {
+                    if (::matrixView.isInitialized) {
+                        matrixView.setCustomPalette("#39FF14", "#FF2A6D", isHldDark)
+                        uiHandler.postDelayed({ applyAvatarPalette() }, 3200L)
+                    }
+                }
+                "CARPLAY_ROLL" -> {
+                    if (::musicPanel.isInitialized) {
+                        musicPanel.animate().rotation(360f).setDuration(850L).withEndAction {
+                            musicPanel.rotation = 0f
+                        }.start()
+                    }
+                }
+                "CARPLAY_GRAVITY" -> {
+                    if (::musicPanel.isInitialized) {
+                        val drop = (resources.displayMetrics.density * 90f)
+                        musicPanel.animate().translationY(drop).rotation(4f).setDuration(450L).start()
+                        uiHandler.postDelayed({
+                            musicPanel.animate().translationY(0f).rotation(0f).setDuration(600L).start()
+                        }, 3200L)
+                    }
+                }
+                "CARPLAY_TINY" -> {
+                    if (::matrixView.isInitialized) matrixView.animate().scaleX(0.45f).scaleY(0.45f).setDuration(350L).start()
+                    if (::musicPanel.isInitialized) musicPanel.animate().scaleX(0.72f).scaleY(0.72f).setDuration(350L).start()
+                    uiHandler.postDelayed({
+                        if (::matrixView.isInitialized) matrixView.animate().scaleX(1f).scaleY(1f).setDuration(420L).start()
+                        if (::musicPanel.isInitialized) musicPanel.animate().scaleX(1f).scaleY(1f).setDuration(420L).start()
+                    }, 4200L)
+                }
+                "CARPLAY_UPSIDE_DOWN" -> {
+                    if (::musicPanel.isInitialized) {
+                        musicPanel.animate().rotation(180f).setDuration(520L).start()
+                        uiHandler.postDelayed({
+                            musicPanel.animate().rotation(0f).setDuration(520L).start()
+                        }, 4200L)
+                    }
+                }
+                "CARPLAY_MIRROR" -> {
+                    if (::matrixView.isInitialized) {
+                        matrixView.animate().scaleX(-1f).setDuration(280L).start()
+                        uiHandler.postDelayed({
+                            matrixView.animate().scaleX(1f).setDuration(280L).start()
+                        }, 4500L)
+                    }
+                }
+                "CARPLAY_BOUNCE" -> {
+                    if (::matrixView.isInitialized) {
+                        val d = resources.displayMetrics.density
+                        val ys = floatArrayOf(-34f, 14f, -24f, 8f, -12f, 0f)
+                        ys.forEachIndexed { idx, y ->
+                            uiHandler.postDelayed({
+                                matrixView.animate().translationY(y * d).setDuration(180L).start()
+                            }, idx * 200L)
+                        }
+                    }
+                }
+                "CARPLAY_GHOST" -> {
+                    if (::musicPanel.isInitialized) {
+                        val alphas = floatArrayOf(0.2f, 1f, 0.2f, 1f, 0.25f, 1f)
+                        alphas.forEachIndexed { idx, a ->
+                            uiHandler.postDelayed({
+                                musicPanel.animate().alpha(a).setDuration(240L).start()
+                            }, idx * 300L)
+                        }
+                    }
+                }
+                "CARPLAY_TILT" -> {
+                    val degs = floatArrayOf(-9f, 9f, -6f, 6f, 0f)
+                    degs.forEachIndexed { idx, deg ->
+                        uiHandler.postDelayed({
+                            if (::musicPanel.isInitialized) musicPanel.animate().rotation(deg).setDuration(420L).start()
+                            if (::matrixView.isInitialized) matrixView.animate().rotation(-deg).setDuration(420L).start()
+                        }, idx * 450L)
+                    }
+                }
+                "CARPLAY_SPIN_AVATAR" -> {
+                    if (::matrixView.isInitialized) {
+                        matrixView.animate().rotation(720f).setDuration(1050L).withEndAction {
+                            matrixView.rotation = 0f
+                        }.start()
+                    }
                 }
             }
-            return
         }
-        if (!isTtsReady) {
-            pendingStartupSpeech = text
-            if (releaseInputOnDone) setInputState(true)
-            return
-        }
+    }
 
-        lastSpokenAt = SystemClock.elapsedRealtime()
-        val utteranceId = "mon-${++utteranceCounter}"
-        activeUtteranceId = utteranceId
-        unlockAfterUtterance = releaseInputOnDone
-        viewModel.music.pauseForSpeech()
-        uiHandler.removeCallbacks(resetSpeechVolume)
-        uiHandler.postDelayed(resetSpeechVolume, 40_000L)
-        val params = Bundle().apply {
-            putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, android.media.AudioManager.STREAM_MUSIC)
-            putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, viewModel.music.voiceVolumeGain)
+    private fun showCarplayMischiefLabDialog() {
+        val d = resources.displayMetrics.density
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((14 * d).toInt(), (10 * d).toInt(), (14 * d).toInt(), (8 * d).toInt())
         }
-        val queued = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
-        MonLogger.d("AliceVoz", "Resultado al enviar respuesta a TTS: $queued (vol=${viewModel.music.voiceVolumeGain})")
-        if (queued != TextToSpeech.SUCCESS) finishUtterance(utteranceId)
+        var dlg: android.app.AlertDialog? = null
+        fun addBtn(label: String, action: () -> Unit) {
+            val b = Button(this).apply {
+                text = label
+                isAllCaps = false
+                textSize = 13f
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = (6 * d).toInt() }
+                setOnClickListener {
+                    dlg?.dismiss()
+                    action()
+                }
+            }
+            box.addView(b)
+        }
+        addBtn("⚡ Glitch ASCII + Sacudida") {
+            triggerCarplayMischief("CARPLAY_GLITCH", "Glitch en el tablero del CarPlay!")
+        }
+        addBtn("💓 Pulso Neón de Pantalla") {
+            triggerCarplayMischief("CARPLAY_PULSE", "Pulso neón al ritmo de la Vitara!")
+        }
+        addBtn("🎨 Flash de Color Neón") {
+            triggerCarplayMischief("CARPLAY_COLOR_FLASH", "Filtro neón activado un ratito!")
+        }
+        addBtn("🌀 Vuelta 360° al Reproductor") {
+            triggerCarplayMischief("CARPLAY_ROLL", "Vuelta completa en el estéreo!")
+        }
+        addBtn("📉 Gravedad en Controles") {
+            triggerCarplayMischief("CARPLAY_GRAVITY", "Se cayeron los controles... ahí van de regreso!")
+        }
+        addBtn("🐜 Modo Miniatura") {
+            triggerCarplayMischief("CARPLAY_TINY", "Todo chiquito en el tablero!")
+        }
+        addBtn("🙃 Voltear Reproductor 180°") {
+            triggerCarplayMischief("CARPLAY_UPSIDE_DOWN", "Tablero de cabeza un ratito!")
+        }
+        addBtn("🪞 Avatar Modo Espejo") {
+            triggerCarplayMischief("CARPLAY_MIRROR", "Modo espejo en el estéreo!")
+        }
+        addBtn("🏀 Rebote del Avatar") {
+            triggerCarplayMischief("CARPLAY_BOUNCE", "Boing boing en la pantalla!")
+        }
+        addBtn("👻 Parpadeo Fantasma") {
+            triggerCarplayMischief("CARPLAY_GHOST", "Parpadeo fantasma en el reproductor!")
+        }
+        addBtn("🥴 Tablero Mareado") {
+            triggerCarplayMischief("CARPLAY_TILT", "Ando medio mareada en la pantalla!")
+        }
+        addBtn("💫 Giro 720° del Avatar") {
+            triggerCarplayMischief("CARPLAY_SPIN_AVATAR", "Doble pirueta!")
+        }
+        addBtn("✨ Re-materializar Avatar") {
+            if (::matrixView.isInitialized) matrixView.replayMaterialize()
+        }
+        addBtn("👻 Ocultar / Mostrar Avatar") {
+            if (::matrixView.isInitialized) {
+                matrixView.visibility = if (matrixView.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            }
+        }
+        val scroll = android.widget.ScrollView(this).apply { addView(box) }
+        dlg = android.app.AlertDialog.Builder(this)
+            .setTitle("🧪 Lab de Travesuras CarPlay")
+            .setView(scroll)
+            .setNegativeButton("Cerrar", null)
+            .show()
+    }
+
+    private fun showHostIpDialog() {
+        val input = EditText(this).apply {
+            hint = "Ej: 192.168.43.1 (vacío = auto)"
+            setText(viewModel.state.get("lily_host_ip"))
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("IP del servidor LilyXM7 (Puerto 8790)")
+            .setView(input)
+            .setPositiveButton("Guardar") { _, _ ->
+                carplayLink?.setManualHost(input.text.toString())
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun showLinkLogsDialog() {
+        val link = carplayLink
+        val logs = link?.getLogsText() ?: "Sin enlace iniciado."
+        val d = resources.displayMetrics.density
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((14 * d).toInt(), (10 * d).toInt(), (14 * d).toInt(), (8 * d).toInt())
+        }
+        val tv = TextView(this).apply {
+            text = logs
+            textSize = 11f
+            typeface = android.graphics.Typeface.MONOSPACE
+            setTextIsSelectable(true)
+        }
+        val scroll = android.widget.ScrollView(this).apply {
+            addView(tv)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                (220 * d).toInt()
+            )
+        }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, (8 * d).toInt(), 0, 0)
+        }
+        val btnCopy = Button(this).apply {
+            text = "📋 COPIAR"
+            setOnClickListener {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("CarPlay Logs", link?.getLogsText() ?: logs))
+                android.widget.Toast.makeText(this@Skull, "Logs copiados", android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }
+        val btnSave = Button(this).apply {
+            text = "💾 GUARDAR"
+            setOnClickListener {
+                val f = link?.exportLogsFile(this@Skull)
+                if (f != null) {
+                    android.widget.Toast.makeText(this@Skull, "Guardado: ${f.absolutePath}", android.widget.Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+        lateinit var btnToggle: Button
+        btnToggle = Button(this).apply {
+            val enabled = link?.isLogsEnabled() ?: MonLogger.ENABLED
+            text = if (enabled) "🔕 LOGS: ON" else "🔔 LOGS: OFF"
+            setOnClickListener {
+                val next = !(link?.isLogsEnabled() ?: MonLogger.ENABLED)
+                link?.setLogsEnabled(next)
+                MonLogger.ENABLED = next
+                viewModel.state.put("logs_enabled", next.toString())
+                btnToggle.text = if (next) "🔕 LOGS: ON" else "🔔 LOGS: OFF"
+                tv.text = link?.getLogsText() ?: logs
+            }
+        }
+        val btnClear = Button(this).apply {
+            text = "🗑"
+            setOnClickListener {
+                link?.clearLogs()
+                tv.text = link?.getLogsText() ?: "Sin logs."
+            }
+        }
+        row.addView(btnCopy, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        row.addView(btnSave, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        row.addView(btnToggle, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.1f))
+        row.addView(btnClear, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        box.addView(scroll)
+        box.addView(row)
+
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Logs de enlace CarPlay ↔ LilyXM7")
+            .setView(box)
+            .setPositiveButton("Reconectar") { _, _ -> link?.reconnect() }
+            .setNegativeButton("Cerrar", null)
+            .show()
     }
 
     private fun finishUtterance(id: String?) {
@@ -1563,6 +2251,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             matrixView.setAnimationRunning(true)
             musicPanel.setPanelActive(true)
             refreshArtwork(musicPanel)
+            carplayLink?.start()
         }
         if (::etUserInput.isInitialized) {
             HardwareKeyboardHelper.setupHardwareKeyboard(
@@ -1605,10 +2294,16 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_RUNNING_MODERATE) {
+            factsByTrack.evictAll()
+            lastFactIndex.evictAll()
+            cachedSpanishVoices = emptyList()
+        }
         if (level >= TRIM_MEMORY_RUNNING_LOW && ::musicPanel.isInitialized) {
             clearTrackArtwork()
+            if (::dialogueBox.isInitialized) dialogueBox.releaseAudioResources()
         }
-        if (level >= TRIM_MEMORY_RUNNING_CRITICAL && !isListening) {
+        if (level >= TRIM_MEMORY_RUNNING_LOW && !isListening) {
             OfflineMonSpeech.releaseCachedModel()
         }
     }
@@ -1630,14 +2325,18 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
         if (::matrixView.isInitialized) matrixView.setAnimationRunning(false)
         if (::musicPanel.isInitialized) musicPanel.setPanelActive(false)
+        if (::dialogueBox.isInitialized) dialogueBox.releaseAudioResources()
+        if (limitedMemory) OfflineMonSpeech.releaseCachedModel()
         if (::musicPanel.isInitialized) {
             viewModel.music.pauseForBackground(releaseDecoder = limitedMemory)
             if (limitedMemory) clearTrackArtwork()
         }
+        carplayLink?.stop()
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        carplayLink?.stop()
         isAppInForeground = false
         uiHandler.removeCallbacksAndMessages(null)
         aiJob?.cancel()

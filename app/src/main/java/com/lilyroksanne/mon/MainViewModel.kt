@@ -6,8 +6,8 @@ import android.app.Application
 import com.lilyroksanne.mon.data.db.MemoryRepository
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
-    val memoryRepo = MemoryRepository(application)
-    internal val state = MonStateStore.get(application)
+    val memoryRepo by lazy { MemoryRepository(application) }
+    internal val state by lazy { MonStateStore.get(application) }
     private val player = lazy {
         LocalMp3Player(application, application.getSharedPreferences("MonMp3", Context.MODE_PRIVATE), state)
     }

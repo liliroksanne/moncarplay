@@ -5,6 +5,8 @@ import android.content.Context
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -17,15 +19,21 @@ import java.io.File
 import java.util.zip.ZipInputStream
 
 /**
- * Optimized offline Spanish speech recognizer powered by Vosk:
- * - Reuses the model across calls when the device has room to keep it in memory.
- * - Streams 50ms audio frames and monitors partial results for an end-of-speech grace period,
- *   so short car commands ("pon música", "siguiente rola") respond almost immediately.
+ * Low-RAM offline Spanish speech recognizer powered by Vosk:
+ * - Can unpack the zip to disk in background with 0 MB native RAM overhead.
+ * - Keeps the ~60 MB native Vosk Model cached briefly across back-to-back voice commands
+ *   and automatically releases it after IDLE_RELEASE_MS (90s) of inactivity (or immediately
+ *   when retainModel=false or on low-memory/background events).
  */
 internal class OfflineMonSpeech(private val context: Context) {
 
+    suspend fun unpackOnly() {
+        unpack(context.applicationContext)
+    }
+
     suspend fun warmUp() {
         getOrLoadModel()
+        scheduleIdleRelease()
     }
 
     @SuppressLint("MissingPermission")
@@ -34,11 +42,16 @@ internal class OfflineMonSpeech(private val context: Context) {
         onPartial: (String) -> Unit = {},
         retainModel: Boolean = true
     ): String = microphone.withLock {
-        if (retainModel) {
-            capture(getOrLoadModel(), onReady, onPartial)
-        } else {
-            val model = modelLock.withLock { loadModel() }
-            model.use { capture(it, onReady, onPartial) }
+        cancelIdleRelease()
+        try {
+            if (retainModel) {
+                capture(getOrLoadModel(), onReady, onPartial)
+            } else {
+                val model = modelLock.withLock { loadModel() }
+                model.use { capture(it, onReady, onPartial) }
+            }
+        } finally {
+            if (retainModel) scheduleIdleRelease()
         }
     }
 
@@ -96,12 +109,11 @@ internal class OfflineMonSpeech(private val context: Context) {
                         }
                     }
 
-                    if (lastSpeechChangeMs > 0 && (now - lastSpeechChangeMs) >= 1_650L) {
+                    if (lastSpeechChangeMs > 0 && (now - lastSpeechChangeMs) >= 1_500L) {
                         val finalized = extractField(recognizer.finalResult, "text")
                         return (segments + finalized.ifBlank { lastPartial }).filter(String::isNotBlank).joinToString(" ")
                     }
 
-                    // No speech detected at all within 5s -> stop waiting
                     if (lastSpeechChangeMs == 0L && now >= noSpeechDeadline) {
                         break
                     }
@@ -138,7 +150,7 @@ internal class OfflineMonSpeech(private val context: Context) {
             throw IllegalStateException("Esta instalación no trae el modelo en español. Actualiza Mon con la APK completa.", error)
         }
         ZipInputStream(asset.buffered()).use { zip ->
-            val buffer = ByteArray(64 * 1024)
+            val buffer = ByteArray(32 * 1024)
             var entry = zip.nextEntry
             while (entry != null) {
                 val name = entry.name.removePrefix("vosk-model-small-es-0.42/")
@@ -170,11 +182,25 @@ internal class OfflineMonSpeech(private val context: Context) {
     companion object {
         private const val SAMPLE_RATE = 16000
         private const val MODEL_ASSET = "vosk-es-0.42.zip"
+        private const val IDLE_RELEASE_MS = 90_000L
         private val microphone = Mutex()
         private val modelLock = Mutex()
+        private val idleHandler = Handler(Looper.getMainLooper())
+        private val idleReleaseRunnable = Runnable { releaseCachedModel() }
+        @Volatile
         private var cachedModel: Model? = null
 
+        private fun scheduleIdleRelease() {
+            idleHandler.removeCallbacks(idleReleaseRunnable)
+            idleHandler.postDelayed(idleReleaseRunnable, IDLE_RELEASE_MS)
+        }
+
+        private fun cancelIdleRelease() {
+            idleHandler.removeCallbacks(idleReleaseRunnable)
+        }
+
         fun releaseCachedModel() {
+            cancelIdleRelease()
             if (!microphone.tryLock()) return
             try {
                 if (!modelLock.tryLock()) return

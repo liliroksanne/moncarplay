@@ -16,11 +16,14 @@ import android.widget.TextView
  * so low-RAM CarPlay head units never show a blank/black screen while
  * subsystems (audio, TTS, Matrix avatar, Drive sync) initialize progressively.
  */
-internal class CyberBootOverlay(context: Context) : LinearLayout(context) {
+internal class CyberBootOverlay(context: Context, isDark: Boolean = true) : LinearLayout(context) {
 
-    private val neonGreen = Color.rgb(57, 255, 20)
-    private val neonCyan = Color.rgb(0, 240, 255)
-    private val neonMagenta = Color.rgb(255, 42, 133)
+    private val neonGreen = Color.parseColor(if (isDark) "#39FF14" else "#0A9C6D")
+    private val neonCyan = Color.parseColor(if (isDark) "#00F0FF" else "#007B8A")
+    private val neonMagenta = Color.parseColor(if (isDark) "#FF2A6D" else "#D91B5C")
+    private val bgMain = Color.parseColor(if (isDark) "#0D0A1A" else "#F2EFFA")
+    private val boxBg = Color.parseColor(if (isDark) "#141028" else "#FFFFFF")
+    private val logColor = Color.parseColor(if (isDark) "#CDF5D7" else "#19142C")
 
     private val tvTitle: TextView
     private val tvSubtitle: TextView
@@ -32,47 +35,48 @@ internal class CyberBootOverlay(context: Context) : LinearLayout(context) {
     init {
         orientation = VERTICAL
         gravity = Gravity.CENTER_VERTICAL
-        setBackgroundColor(Color.rgb(4, 3, 10))
-        val padH = dp(28)
-        val padV = dp(20)
+        setBackgroundColor(bgMain)
+        val compact = resources.displayMetrics.widthPixels < dp(420) || resources.displayMetrics.heightPixels < dp(420)
+        val padH = dp(if (compact) 14 else 28)
+        val padV = dp(if (compact) 12 else 20)
         setPadding(padH, padV, padH, padV)
 
         val terminalBox = LinearLayout(context).apply {
             orientation = VERTICAL
-            setPadding(dp(20), dp(18), dp(20), dp(18))
+            setPadding(dp(if (compact) 12 else 20), dp(if (compact) 12 else 18), dp(if (compact) 12 else 20), dp(if (compact) 12 else 18))
             background = GradientDrawable().apply {
-                setColor(Color.rgb(7, 5, 16))
+                setColor(boxBg)
                 setStroke(dp(2), neonGreen)
-                cornerRadius = dp(8).toFloat()
+                cornerRadius = 0f
             }
         }
 
         tvTitle = TextView(context).apply {
             text = "> BOTEANDO APP..."
-            textSize = 28f
+            textSize = if (compact) 21f else 28f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             setTextColor(neonGreen)
         }
 
         tvSubtitle = TextView(context).apply {
             text = "MON-CARPLAY LINUX KERNEL // LOW-RAM MODE"
-            textSize = 13f
+            textSize = if (compact) 11f else 13f
             typeface = Typeface.MONOSPACE
             setTextColor(neonCyan)
         }
 
         tvBootLog = TextView(context).apply {
-            textSize = 14f
+            textSize = if (compact) 11.5f else 14f
             typeface = Typeface.MONOSPACE
-            setTextColor(Color.rgb(205, 245, 215))
-            setLineSpacing(dp(4).toFloat(), 1f)
-            minLines = 6
+            setTextColor(logColor)
+            setLineSpacing(dp(if (compact) 2 else 4).toFloat(), 1f)
+            minLines = if (compact) 5 else 6
             maxLines = 8
         }
 
         tvAsciiBar = TextView(context).apply {
             text = "[░░░░░░░░░░░░░░░░░░░░]   0%"
-            textSize = 16f
+            textSize = if (compact) 13f else 16f
             typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
             setTextColor(neonMagenta)
         }

@@ -21,7 +21,8 @@ import java.util.Locale
  * Añade colores dinámicos en Logcat según la clase que emite el log.
  */
 object MonLogger {
-    const val ENABLED = true
+    @Volatile
+    var ENABLED = true
     private const val GLOBAL_TAG = "MonLog"
     private var logFile: File? = null
     private var appContext: Context? = null
@@ -62,15 +63,16 @@ object MonLogger {
     // =======================================================
 
     private val dateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.getDefault())
-    private val scope = CoroutineScope(Dispatchers.IO)
+    private val scope = CoroutineScope(Dispatchers.IO.limitedParallelism(1))
     private val mutex = Mutex()
 
     /**
      * Inicializa el logger para que cree la estructura por día y por corrida.
+     * Limpia automáticamente carpetas de logs con más de 5 días para no llenar el almacenamiento del CarPlay.
      */
     fun init(context: Context) {
-        if (!ENABLED) return
         appContext = context.applicationContext
+        if (!ENABLED) return
 
         val now = Date()
         currentDayFolderName = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault()).format(now)
@@ -78,6 +80,14 @@ object MonLogger {
 
         // 1. Obtener directorio base de logs de la app
         val baseDir = context.getExternalFilesDir("Logs") ?: File(context.filesDir, "Logs")
+
+        // Podar carpetas antiguas (mantener solo los últimos 5 días)
+        runCatching {
+            baseDir.listFiles { f -> f.isDirectory }
+                ?.sortedByDescending { it.name }
+                ?.drop(5)
+                ?.forEach { it.deleteRecursively() }
+        }
 
         // 2. Crear subcarpeta por día: ej. "2026-10-31"
         val dayFolder = File(baseDir, currentDayFolderName)

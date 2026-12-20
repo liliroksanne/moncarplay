@@ -20,8 +20,8 @@ android {
         applicationId = "com.lilyroksanne.mon"
         minSdk = 27
         targetSdk = 37
-        versionCode = 16
-        versionName = "2.11.5"
+        versionCode = 41
+        versionName = "2.24.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         
@@ -31,6 +31,7 @@ android {
 
     buildTypes {
         release {
+            isShrinkResources = true
             optimization {
                 enable = true
                 packageScope = setOf("androidx.**", "kotlin.**", "kotlinx.**")

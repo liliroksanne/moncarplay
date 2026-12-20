@@ -30,8 +30,10 @@ import java.util.Locale
 internal class CyberStatusHeader(context: Context) : LinearLayout(context) {
 
     private val handler = Handler(Looper.getMainLooper())
+    private val esMxLocale = Locale("es", "MX")
     private val clockFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
-    private val dateFormat = SimpleDateFormat("EEE dd MMM yyyy", Locale("es", "MX"))
+    private val dateFormat = SimpleDateFormat("EEE dd MMM yyyy", esMxLocale)
+    private val batteryFilter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
     private val dateBuf = Date()
     private val memInfo = ActivityManager.MemoryInfo()
 
@@ -46,12 +48,14 @@ internal class CyberStatusHeader(context: Context) : LinearLayout(context) {
 
     private var active = false
     private var tickCount = 0
+    private var lastDateMinute = -1L
+    private var lastTelemetryText = ""
 
     private val ticker = object : Runnable {
         override fun run() {
             if (!active) return
             updateClock()
-            if (tickCount % 5 == 0) {
+            if (tickCount % 15 == 0) {
                 updateTelemetry()
             }
             tickCount++
@@ -121,6 +125,34 @@ internal class CyberStatusHeader(context: Context) : LinearLayout(context) {
         updateTelemetry()
     }
 
+    fun setHldTheme(isDark: Boolean) {
+        background = GradientDrawable().apply {
+            setColor(Color.parseColor(if (isDark) "#141028" else "#FFFFFF"))
+            setStroke(dp(1), Color.parseColor(if (isDark) "#2C244F" else "#CFC6E6"))
+            cornerRadius = 0f
+        }
+        tvClock.setTextColor(Color.parseColor(if (isDark) "#00F0FF" else "#007B8A"))
+        tvDate.setTextColor(Color.parseColor(if (isDark) "#39FF14" else "#0A9C6D"))
+        tvTelemetry.setTextColor(Color.parseColor(if (isDark) "#A82D6C" else "#8F265C"))
+        tvLockHint.setTextColor(Color.parseColor(if (isDark) "#FFB800" else "#A66300"))
+    }
+
+    fun setCompact(compact: Boolean) {
+        if (compact) {
+            setPadding(dp(6), dp(4), dp(6), dp(4))
+            tvClock.textSize = 19f
+            tvDate.textSize = 11f
+            tvTelemetry.textSize = 9.5f
+            tvLockHint.textSize = 9.5f
+        } else {
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            tvClock.textSize = 26f
+            tvDate.textSize = 13.5f
+            tvTelemetry.textSize = 10.5f
+            tvLockHint.textSize = 10.5f
+        }
+    }
+
     fun start() {
         if (active) return
         active = true
@@ -144,9 +176,14 @@ internal class CyberStatusHeader(context: Context) : LinearLayout(context) {
     }
 
     private fun updateClock() {
-        dateBuf.time = System.currentTimeMillis()
+        val now = System.currentTimeMillis()
+        dateBuf.time = now
         tvClock.text = clockFormat.format(dateBuf)
-        tvDate.text = "mon@carplay:~$ ${dateFormat.format(dateBuf).uppercase(Locale("es", "MX"))}"
+        val minuteBucket = now / 60_000L
+        if (minuteBucket != lastDateMinute) {
+            lastDateMinute = minuteBucket
+            tvDate.text = "mon@carplay:~$ ${dateFormat.format(dateBuf).uppercase(esMxLocale)}"
+        }
     }
 
     private fun updateTelemetry() {
@@ -154,7 +191,11 @@ internal class CyberStatusHeader(context: Context) : LinearLayout(context) {
         val btLabel = readBluetoothLabel()
         val volLabel = readVolumeLabel()
         val pwrLabel = readPowerOrRamLabel()
-        tvTelemetry.text = "$netLabel  $btLabel  $volLabel  $pwrLabel"
+        val next = "$netLabel  $btLabel  $volLabel  $pwrLabel"
+        if (next != lastTelemetryText) {
+            lastTelemetryText = next
+            tvTelemetry.text = next
+        }
     }
 
     private fun readNetworkLabel(): String {
@@ -196,7 +237,7 @@ internal class CyberStatusHeader(context: Context) : LinearLayout(context) {
 
     private fun readPowerOrRamLabel(): String {
         val battery = runCatching {
-            val intent = context.applicationContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val intent = context.applicationContext.registerReceiver(null, batteryFilter)
             val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
             val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
             val plugged = intent?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0

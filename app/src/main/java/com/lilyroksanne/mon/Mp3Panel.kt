@@ -17,6 +17,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import java.util.Locale
 
@@ -52,6 +53,7 @@ internal class Mp3Panel(
     private var currentCoverBitmap: Bitmap? = null
     private var sync = DriveSyncStatus.State()
     private var panelActive = false
+    private var visualizerRemoteOff = false
     private var isUserSeeking = false
 
     private val progressHandler = Handler(Looper.getMainLooper())
@@ -188,6 +190,24 @@ internal class Mp3Panel(
         progressBackgroundTintList = ColorStateList.valueOf(Color.argb(90, 0, 240, 255))
     }
 
+    private val contentLayout = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(10), dp(6), dp(12), dp(6))
+    }
+    private val contentScroll = ScrollView(context).apply {
+        isFillViewport = true
+        isVerticalScrollBarEnabled = false
+        overScrollMode = View.OVER_SCROLL_NEVER
+        addView(contentLayout, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+    }
+    private lateinit var playbackRow: LinearLayout
+    private lateinit var actionRow: LinearLayout
+    private lateinit var volRow: LinearLayout
+    private lateinit var syncCard: LinearLayout
+    private val micRef: View = microphone
+    private var lastCompact: Boolean? = null
+    private var lastLandscape: Boolean? = null
+
     init {
         background = GradientDrawable(
             GradientDrawable.Orientation.TL_BR,
@@ -196,10 +216,7 @@ internal class Mp3Panel(
 
         addView(coverView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
-        val content = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(10), dp(6), dp(12), dp(6))
-        }
+        val content = contentLayout
 
         // 1. Large Linux Console Clock, Date & System Icons
         content.addView(
@@ -212,7 +229,9 @@ internal class Mp3Panel(
             addView(track, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
             addView(factButton, LinearLayout.LayoutParams(dp(58), dp(34)))
         }
-        content.addView(trackRow, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        content.addView(trackRow, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(4)
+        })
         content.addView(
             status,
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
@@ -241,7 +260,7 @@ internal class Mp3Panel(
             }
         )
 
-        // 4. Optimized 12-bar Cyberpunk Frequency Visualizer
+        // 4. Optimized Cyberpunk Frequency Visualizer
         content.addView(
             visualizer,
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(34)).apply {
@@ -253,11 +272,11 @@ internal class Mp3Panel(
         previous.textSize = 19f
         toggle.textSize = 21f
         next.textSize = 19f
-        addRow(content, previous, toggle, next, height = 44)
-        addRow(content, addMp3Btn, library, equalizerButton, height = 38)
+        playbackRow = addRow(content, previous, toggle, next, height = 44)
+        actionRow = addRow(content, addMp3Btn, library, equalizerButton, height = 38)
 
         // Sleek Cyberpunk Volume Bar + Shuffle Row
-        val volRow = LinearLayout(context).apply {
+        volRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             addView(label(11f, neonMagenta).apply {
@@ -289,7 +308,7 @@ internal class Mp3Panel(
         // 5. Hablar voice button in the left panel
         content.addView(
             microphone,
-            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(50)).apply {
                 topMargin = dp(5)
             }
         )
@@ -297,7 +316,7 @@ internal class Mp3Panel(
         content.addView(View(context), LinearLayout.LayoutParams(1, 0, 1f))
 
         // 6. Bottom Drive Sync Progress & Diagnostic Bar
-        val syncCard = LinearLayout(context).apply {
+        syncCard = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(8), dp(5), dp(8), dp(5))
             background = syncCardBorder
@@ -322,7 +341,7 @@ internal class Mp3Panel(
             }
         )
 
-        addView(content, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(contentScroll, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(
             rightBorderLine,
             LayoutParams(dp(2), LayoutParams.MATCH_PARENT, Gravity.END)
@@ -331,6 +350,105 @@ internal class Mp3Panel(
         renderSync(sync)
         music.onChange = ::refresh
         refresh()
+    }
+
+    fun applyResponsiveLayout(panelWidthDp: Int, panelHeightDp: Int, isLandscape: Boolean) {
+        val compact = panelHeightDp < 455 || panelWidthDp < 305
+        if (lastLandscape != isLandscape) {
+            lastLandscape = isLandscape
+            rightBorderLine.layoutParams = if (isLandscape) {
+                LayoutParams(dp(2), LayoutParams.MATCH_PARENT, Gravity.END)
+            } else {
+                LayoutParams(LayoutParams.MATCH_PARENT, dp(2), Gravity.TOP)
+            }
+        }
+        if (lastCompact == compact) return
+        lastCompact = compact
+
+        statusHeader.setCompact(compact)
+        if (compact) {
+            contentLayout.setPadding(dp(8), dp(4), dp(8), dp(4))
+            track.textSize = 13.5f
+            status.textSize = 9.5f
+            (factButton.layoutParams as? LinearLayout.LayoutParams)?.apply {
+                width = dp(50)
+                height = dp(28)
+            }
+            factButton.textSize = 10f
+            (trackSeekBar.layoutParams as? LinearLayout.LayoutParams)?.height = dp(22)
+            (visualizer.layoutParams as? LinearLayout.LayoutParams)?.height = dp(22)
+            previous.textSize = 16f
+            toggle.textSize = 18f
+            next.textSize = 16f
+            resizeRow(playbackRow, 36, 3)
+            resizeRow(actionRow, 32, 3)
+            addMp3Btn.textSize = 10.5f
+            library.textSize = 10.5f
+            equalizerButton.textSize = 10.5f
+            (volRow.layoutParams as? LinearLayout.LayoutParams)?.apply {
+                height = dp(30)
+                topMargin = dp(2)
+            }
+            (volumeBar.layoutParams as? LinearLayout.LayoutParams)?.height = dp(26)
+            (shuffleButton.layoutParams as? LinearLayout.LayoutParams)?.apply {
+                width = dp(68)
+                height = dp(28)
+            }
+            shuffleButton.textSize = 10f
+            (micRef.layoutParams as? LinearLayout.LayoutParams)?.apply {
+                height = dp(40)
+                topMargin = dp(4)
+            }
+            (micRef as? Button)?.textSize = 14f
+            syncCard.setPadding(dp(6), dp(3), dp(6), dp(3))
+            syncTitle.textSize = 10f
+            syncNote.textSize = 9.5f
+        } else {
+            contentLayout.setPadding(dp(10), dp(6), dp(12), dp(6))
+            track.textSize = 15f
+            status.textSize = 10.5f
+            (factButton.layoutParams as? LinearLayout.LayoutParams)?.apply {
+                width = dp(58)
+                height = dp(34)
+            }
+            factButton.textSize = 11.5f
+            (trackSeekBar.layoutParams as? LinearLayout.LayoutParams)?.height = dp(28)
+            (visualizer.layoutParams as? LinearLayout.LayoutParams)?.height = dp(34)
+            previous.textSize = 19f
+            toggle.textSize = 21f
+            next.textSize = 19f
+            resizeRow(playbackRow, 44, 5)
+            resizeRow(actionRow, 38, 5)
+            addMp3Btn.textSize = 11.5f
+            library.textSize = 11.5f
+            equalizerButton.textSize = 11.5f
+            (volRow.layoutParams as? LinearLayout.LayoutParams)?.apply {
+                height = dp(38)
+                topMargin = dp(4)
+            }
+            (volumeBar.layoutParams as? LinearLayout.LayoutParams)?.height = dp(34)
+            (shuffleButton.layoutParams as? LinearLayout.LayoutParams)?.apply {
+                width = dp(84)
+                height = dp(36)
+            }
+            shuffleButton.textSize = 11.5f
+            (micRef.layoutParams as? LinearLayout.LayoutParams)?.apply {
+                height = dp(52)
+                topMargin = dp(5)
+            }
+            (micRef as? Button)?.textSize = 16f
+            syncCard.setPadding(dp(8), dp(5), dp(8), dp(5))
+            syncTitle.textSize = 11f
+            syncNote.textSize = 10f
+        }
+        contentLayout.requestLayout()
+    }
+
+    private fun resizeRow(row: LinearLayout, heightDp: Int, topMarginDp: Int) {
+        (row.layoutParams as? LinearLayout.LayoutParams)?.topMargin = dp(topMarginDp)
+        for (i in 0 until row.childCount) {
+            (row.getChildAt(i).layoutParams as? LinearLayout.LayoutParams)?.height = dp(heightDp)
+        }
     }
 
     private fun showEqualizer() {
@@ -386,7 +504,7 @@ internal class Mp3Panel(
             statusHeader.stop()
             progressHandler.removeCallbacks(progressTicker)
         }
-        visualizer.setActive(active)
+        visualizer.setActive(active && !visualizerRemoteOff)
     }
 
     fun setUnlockHint(message: String?) {
@@ -582,7 +700,14 @@ internal class Mp3Panel(
             progressHandler.postDelayed(progressTicker, 500L)
         }
 
-        visualizer.updateAudioState(music.isActive, music.audioSessionId)
+        if (visualizerRemoteOff) {
+            visualizer.setActive(false)
+            visualizer.visibility = View.GONE
+        } else {
+            visualizer.visibility = View.VISIBLE
+            visualizer.setActive(panelActive)
+            visualizer.updateAudioState(music.isActive, music.audioSessionId)
+        }
         factButton.isEnabled = music.currentUri != null
         equalizerButton.text = if (music.eqPreset == MusicEqPreset.FLAT) "EQ" else "EQ · ON"
         shuffleButton.text = if (music.shuffle) "ALEAT. ✓" else "ALEATORIO"
@@ -590,7 +715,7 @@ internal class Mp3Panel(
         onMusicChanged(this)
     }
 
-    private fun addRow(parent: LinearLayout, vararg buttons: Button, height: Int) {
+    private fun addRow(parent: LinearLayout, vararg buttons: Button, height: Int): LinearLayout {
         val row = LinearLayout(context)
         buttons.forEachIndexed { index, button ->
             row.addView(
@@ -606,6 +731,7 @@ internal class Mp3Panel(
                 topMargin = dp(5)
             }
         )
+        return row
     }
 
     private fun label(size: Float, color: Int) = TextView(context).apply {
@@ -622,6 +748,50 @@ internal class Mp3Panel(
     ) = monButton(context, title, description, strokeColor, action)
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()
+
+    fun setVisualizerRemoteOff(off: Boolean) {
+        if (visualizerRemoteOff == off) return
+        visualizerRemoteOff = off
+        if (off) {
+            visualizer.setActive(false)
+            visualizer.visibility = View.GONE
+        } else {
+            visualizer.visibility = View.VISIBLE
+            visualizer.setActive(panelActive)
+            visualizer.updateAudioState(music.isActive, music.audioSessionId)
+        }
+    }
+
+    fun setHldTheme(isDark: Boolean) {
+        val bg = Color.parseColor(if (isDark) "#D00D0A1A" else "#D8F2EFFA")
+        val card = Color.parseColor(if (isDark) "#141028" else "#FFFFFF")
+        val border = Color.parseColor(if (isDark) "#2C244F" else "#CFC6E6")
+        val text = Color.parseColor(if (isDark) "#F0EDFF" else "#19142C")
+        val muted = Color.parseColor(if (isDark) "#8A82B0" else "#625A85")
+        val accent = Color.parseColor(if (isDark) "#2DE2E6" else "#0097A7")
+
+        setBackgroundColor(bg)
+        statusHeader.setHldTheme(isDark)
+        coverView.alpha = if (isDark) 0.42f else 0.14f
+        rightBorderLine.setBackgroundColor(border)
+        track.setTextColor(text)
+        status.setTextColor(muted)
+        tvDuration.setTextColor(muted)
+        volumeValue.setTextColor(accent)
+        syncCardBorder.setColor(card)
+        syncCardBorder.setStroke(dp(1), border)
+        syncNote.setTextColor(text)
+
+        val panelButtons = listOf(factButton, equalizerButton, shuffleButton, previous, toggle, next, addMp3Btn, library)
+        for (btn in panelButtons) {
+            btn.background = GradientDrawable().apply {
+                setColor(card)
+                setStroke(dp(1), border)
+                cornerRadius = 0f
+            }
+            btn.setTextColor(text)
+        }
+    }
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()

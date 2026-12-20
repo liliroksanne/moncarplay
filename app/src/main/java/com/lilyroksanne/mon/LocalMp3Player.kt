@@ -252,7 +252,7 @@ internal class LocalMp3Player(
     private fun applyVolume() {
         // Reserve 17% headroom below max so TTS voice at voiceVolumeGain is always 17% louder than music
         val musicBase = (volume / 100f) / VOICE_VOLUME_MULTIPLIER
-        val factor = if (micDucking) 0.06f else 1f
+        val factor = if (micDucking) 0.18f else 1f
         val level = (musicBase * factor).coerceIn(0f, 1f)
         if (ready) runCatching { player?.setVolume(level, level) }
     }

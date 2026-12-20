@@ -81,18 +81,34 @@ class MatrixDialogueBox @JvmOverloads constructor(
         setOnClickListener {
             advanceDialogue()
         }
-
-        initTypingAudioTrack()
     }
 
-    private fun initTypingAudioTrack() {
-        try {
+    fun setCompact(compact: Boolean) {
+        val density = context.resources.displayMetrics.density
+        val dp = { v: Int -> (v * density + 0.5f).toInt() }
+        if (compact) {
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            textView.textSize = 15f
+            textView.maxLines = 2
+            textView.setLineSpacing(dp(2).toFloat(), 1.0f)
+        } else {
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            textView.textSize = 20f
+            textView.maxLines = 3
+            textView.setLineSpacing(dp(3).toFloat(), 1.0f)
+        }
+    }
+
+    private fun ensureTypingAudioTrack(): AudioTrack? {
+        if (typingVolume <= 0f) return null
+        typingAudioTrack?.let { return it }
+        return try {
             val bufferSize = AudioTrack.getMinBufferSize(
                 typingSampleRate,
                 AudioFormat.CHANNEL_OUT_MONO,
                 AudioFormat.ENCODING_PCM_8BIT
             )
-            typingAudioTrack = AudioTrack.Builder()
+            AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_GAME)
@@ -109,12 +125,24 @@ class MatrixDialogueBox @JvmOverloads constructor(
                 .setBufferSizeInBytes(bufferSize.coerceAtLeast(512))
                 .setTransferMode(AudioTrack.MODE_STATIC)
                 .build()
-
-            typingAudioTrack?.write(beepBuffer, 0, beepBuffer.size)
-            updateTypingTrackVolume()
+                .also {
+                    it.write(beepBuffer, 0, beepBuffer.size)
+                    it.setVolume(typingVolume)
+                    typingAudioTrack = it
+                }
         } catch (e: Exception) {
             MonLogger.e(TAG, "Error inicializando AudioTrack de tecleo", e)
+            null
         }
+    }
+
+    fun releaseAudioResources() {
+        handler.removeCallbacks(typingRunnable)
+        stopModemSoundLoop()
+        val track = typingAudioTrack
+        typingAudioTrack = null
+        runCatching { track?.stop() }
+        runCatching { track?.release() }
     }
 
     private fun updateTypingTrackVolume() {
@@ -127,14 +155,14 @@ class MatrixDialogueBox @JvmOverloads constructor(
 
     private fun playSynthBeep() {
         try {
-            typingAudioTrack?.let { track ->
+            ensureTypingAudioTrack()?.let { track ->
                 if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
                     track.stop()
                     track.reloadStaticData()
                 }
                 track.play()
             }
-        } catch (e: Exception) {}
+        } catch (_: Exception) {}
     }
 
     // ==========================================
@@ -147,12 +175,12 @@ class MatrixDialogueBox @JvmOverloads constructor(
         modemCoroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
         modemJob = modemCoroutineScope?.launch {
             try {
-                val sampleRate = 44100
+                val sampleRate = 16000
                 val channelConfig = AudioFormat.CHANNEL_OUT_MONO
                 val audioFormat = AudioFormat.ENCODING_PCM_8BIT
 
                 val minSize = AudioTrack.getMinBufferSize(sampleRate, channelConfig, audioFormat)
-                val bufferSize = minSize.coerceAtLeast(4096)
+                val bufferSize = minSize.coerceAtLeast(2048)
 
                 modemAudioTrack = AudioTrack.Builder()
                     .setAudioAttributes(
