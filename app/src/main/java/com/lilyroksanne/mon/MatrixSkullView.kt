@@ -233,6 +233,13 @@ class MatrixSkullView @JvmOverloads constructor(
     private var ghostRowBuf = CharArray(128)
     private val asciiRamp = " .:-=+*#%@AYys"
     private var displayRamp = " .:-=+*#%@AYys"
+    @Volatile
+    private var avatarBodyHidden = false
+
+    fun setAvatarBodyHidden(hidden: Boolean) {
+        avatarBodyHidden = hidden
+        invalidate()
+    }
 
     fun setAsciiSymbolPreset(presetOrChars: String) {
         val clean = presetOrChars.trim()
@@ -751,7 +758,7 @@ class MatrixSkullView @JvmOverloads constructor(
                         bodyRowBuf[ex] = ' '
                     }
                 }
-                if (hasBody) {
+                if (hasBody && !avatarBodyHidden) {
                     val activePaint = if (isRowGlitched && useGlitchColor) {
                         paintGlitch.color = if ((nextInt32() and 1) == 0) Color.WHITE else Color.RED
                         paintGlitch
@@ -940,13 +947,15 @@ class MatrixSkullView @JvmOverloads constructor(
         }
         canvas.restore()
 
-        paintDancerLabel.textSize = (height / 22f).coerceIn(11f, 18f)
-        val statusStr = when {
-            talking -> "ðŸŽ™ HABLANDO Â· ${clip.name.uppercase()}"
-            dancePlaying -> "â™ª BAILANDO Â· ${clip.name.uppercase()} [${gifFrameIdx + 1}/${clip.frames.size}]"
-            else -> "â—† ${clip.name.uppercase()} [${gifFrameIdx + 1}/${clip.frames.size}]"
+        if (!avatarBodyHidden) {
+            paintDancerLabel.textSize = (height / 22f).coerceIn(11f, 18f)
+            val statusStr = when {
+                talking -> "🎙 HABLANDO · ${clip.name.uppercase()}"
+                dancePlaying -> "♪ BAILANDO · ${clip.name.uppercase()} [${gifFrameIdx + 1}/${clip.frames.size}]"
+                else -> "◆ ${clip.name.uppercase()} [${gifFrameIdx + 1}/${clip.frames.size}]"
+            }
+            canvas.drawText(statusStr, width * 0.5f, height - 6f, paintDancerLabel)
         }
-        canvas.drawText(statusStr, width * 0.5f, height - 6f, paintDancerLabel)
     }
 
     override fun onDetachedFromWindow() {

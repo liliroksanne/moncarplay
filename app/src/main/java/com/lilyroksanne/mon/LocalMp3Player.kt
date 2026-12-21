@@ -237,6 +237,23 @@ internal class LocalMp3Player(
         notifyChanged()
     }
 
+    fun syncFromDeviceVolume(): Boolean {
+        return runCatching {
+            val maxIdx = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            if (maxIdx <= 0) return false
+            val curIdx = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+            val pct = kotlin.math.round((curIdx.toFloat() / maxIdx.toFloat()) * 100f).toInt().coerceIn(0, 100)
+            if (kotlin.math.abs(pct - volume) >= 3) {
+                volume = pct
+                state.put("volume", volume.toString())
+                notifyChanged()
+                true
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+    }
+
     fun pauseForSpeech() {
         speechDucking = true
         if (playWhenReady) {

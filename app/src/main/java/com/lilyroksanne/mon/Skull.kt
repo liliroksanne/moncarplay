@@ -99,6 +99,39 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private val musicDownloads by lazy { MusicDownloads(applicationContext) }
+    private val lyricsDb by lazy { MonLyricsDb(applicationContext) }
+    private var activeCarplayLyrics: List<Pair<Int, String>> = emptyList()
+    private var lyricsEnabled = true
+    private var lastShownLyricTitle = ""
+    private var karaokeSizeSp = 20f
+    private var karaokeFont = "MONO"
+    private var karaokeColorHex = "#2DE2E6"
+    private var karaokeOffsetMs = 0
+    private var karaokePos = "BOTTOM"
+    private var karaokeGlow = false
+    private var karaokeExitFx = "NONE"
+    private val localLyricTicker = object : Runnable {
+        override fun run() {
+            if (lyricsEnabled && ::lyricBanner.isInitialized) {
+                val m = viewModel.music
+                if (m.isActive && activeCarplayLyrics.isNotEmpty()) {
+                    val (cur, nxt, prog) = lyricsDb.activeLineProgressAt(activeCarplayLyrics, m.currentPositionMs + karaokeOffsetMs)
+                    if (cur.isNotBlank()) {
+                        if (lyricBanner.visibility != View.VISIBLE) {
+                            lyricBanner.visibility = View.VISIBLE
+                            lyricBanner.bringToFront()
+                        }
+                        lyricBanner.setLines(cur, nxt, prog)
+                    } else {
+                        lyricBanner.visibility = View.GONE
+                    }
+                } else {
+                    lyricBanner.visibility = View.GONE
+                }
+            }
+            uiHandler.postDelayed(this, 100L)
+        }
+    }
 
     private val TAG = "SkullActivity"
     private val viewModel: MainViewModel by viewModels()
@@ -107,6 +140,9 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     private lateinit var dashboard: LinearLayout
     private var bootOverlay: CyberBootOverlay? = null
     private lateinit var matrixView: MatrixSkullView
+    private lateinit var obdHudView: CarplayObdHudView
+    private lateinit var lyricBanner: KaraokeSubtitleView
+    private lateinit var emojiOverlay: EmojiRainOverlayView
     private lateinit var musicPanel: Mp3Panel
     private lateinit var dialogueBox: MatrixDialogueBox
     private lateinit var etUserInput: EditText
@@ -186,6 +222,100 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var isAppInForeground = false
     private var isWideLayout = true
     private var isBootComplete = false
+    private var isCarplayLinked = false
+    private var isAvatarHiddenOnCarplay = false
+    private var aloneSinceMs = 0L
+    private var soloFxCount = 0
+    private var lastSoloFxDesc = "ninguno"
+    private val soloFxRunnable = object : Runnable {
+        override fun run() {
+            val isLinked = isCarplayLinked
+            if (!isLinked || isAvatarHiddenOnCarplay) {
+                if (aloneSinceMs == 0L) {
+                    aloneSinceMs = System.currentTimeMillis()
+                    viewModel.state.put("carplay_alone_since_ms", aloneSinceMs.toString())
+                }
+                if (::matrixView.isInitialized) {
+                    matrixView.alpha = 1f
+                    matrixView.setAvatarBodyHidden(isAvatarHiddenOnCarplay)
+                    val keys = arrayOf("sierpinski", "diamond", "spiral", "hex", "cube")
+                    val chosen = keys[(System.currentTimeMillis() % keys.size).toInt()]
+                    matrixView.launchAsciiShape(generateMonSoloShape(chosen), throwOut = true, durationMs = 17_000L)
+                    soloFxCount++
+                    lastSoloFxDesc = "$soloFxCount fractales/formas solo ($chosen)"
+                }
+                if (::asciiBackdrop.isInitialized && (System.currentTimeMillis() % 3L == 0L)) {
+                    val presets = arrayOf("CYBER", "RUNES", "KATANA", "HEARTS", "BINARY", "CLASSIC")
+                    asciiBackdrop.setAsciiSymbolPreset(presets[(System.currentTimeMillis() % presets.size).toInt()])
+                }
+                if (::emojiOverlay.isInitialized && (System.currentTimeMillis() % 5L < 2L)) {
+                    val pats = arrayOf("RAIN", "FLOAT", "SPIRAL", "EXPLOSION")
+                    val sets = arrayOf("CHILL", "PARTY", "SYNTH", "LOVE")
+                    emojiOverlay.launch(
+                        pats[(System.currentTimeMillis() % pats.size).toInt()],
+                        sets[((System.currentTimeMillis() / 7L) % sets.size).toInt()]
+                    )
+                }
+            }
+            uiHandler.postDelayed(this, 18_000L + (System.currentTimeMillis() % 10_000L))
+        }
+    }
+
+    private fun generateMonSoloShape(kind: String): String = when (kind) {
+        "sierpinski" -> buildString {
+            val n = 16
+            for (y in 0 until n) {
+                for (s in 0 until (n - 1 - y)) append(' ')
+                for (x in 0..y) append(if ((x and (y - x)) == 0) "▲ " else "  ")
+                if (y < n - 1) append('\n')
+            }
+        }
+        "diamond" -> buildString {
+            val r = 8
+            for (y in -r..r) {
+                val w = r - kotlin.math.abs(y)
+                for (x in -r..r) append(if (kotlin.math.abs(x) <= w) (if (kotlin.math.abs(x) == w) '◆' else '·') else ' ')
+                if (y < r) append('\n')
+            }
+        }
+        "spiral" -> buildString {
+            val n = 17
+            val c = n / 2
+            for (y in 0 until n) {
+                for (x in 0 until n) {
+                    val dx = (x - c).toDouble()
+                    val dy = (y - c).toDouble()
+                    val dist = kotlin.math.hypot(dx, dy)
+                    val ang = kotlin.math.atan2(dy, dx)
+                    val v = kotlin.math.sin(dist * 1.4 - ang * 2.0)
+                    append(if (v > 0.35 && dist <= c) '@' else if (v > 0.0 && dist <= c) '*' else ' ')
+                }
+                if (y < n - 1) append('\n')
+            }
+        }
+        "hex" -> buildString {
+            val n = 15
+            val c = n / 2
+            for (y in 0 until n) {
+                for (x in 0 until n) {
+                    val d = kotlin.math.max(kotlin.math.abs(x - c), (kotlin.math.abs(x - c) + kotlin.math.abs(y - c) * 2) / 2)
+                    append(if (d == c || d == c / 2) '⬡' else if (d < c && (x + y) % 3 == 0) ':' else ' ')
+                }
+                if (y < n - 1) append('\n')
+            }
+        }
+        else -> """
+            +---------------+
+            |\             /|
+            | +-----------+ |
+            | |  *  ◆  *  | |
+            | | ◆  CAR  ◆ | |
+            | |  *  ◆  *  | |
+            | +-----------+ |
+            |/             \|
+            +---------------+
+        """.trimIndent()
+    }
 
     // === KIOSK EXIT LOCK STATE (3x Hablar + 1x Play) ===
     private val uiHandler = Handler(Looper.getMainLooper())
@@ -247,6 +377,14 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
         screenContainer.addView(
             asciiBackdrop,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        emojiOverlay = EmojiRainOverlayView(this)
+        screenContainer.addView(
+            emojiOverlay,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -391,6 +529,17 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 if (uri != null && name != null && music.isActive && music.durationMs > 0) {
                     maybeIntroduceTrack(uri, name)
                 }
+                if (name != null && name != lastShownLyricTitle) {
+                    lastShownLyricTitle = name
+                    val cached = lyricsDb.getLyrics(name)
+                    if (!cached.isNullOrBlank()) {
+                        activeCarplayLyrics = lyricsDb.parseLrc(cached)
+                        carplayLink?.sendLyricsHave(name)
+                    } else {
+                        activeCarplayLyrics = emptyList()
+                        if (::lyricBanner.isInitialized) lyricBanner.visibility = View.GONE
+                    }
+                }
                 refreshArtwork(panel)
             }
         ) {
@@ -482,6 +631,19 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         val btnCarplayLab = monButton(this, "🧪", "Lab de Travesuras CarPlay", footerPink) {
             showCarplayMischiefLabDialog()
         }
+        lyricsEnabled = viewModel.state.get("lyrics_enabled")?.toBooleanStrictOrNull() ?: true
+        lateinit var btnLyricsToggle: Button
+        btnLyricsToggle = monButton(this, if (lyricsEnabled) "🎵 LETRA" else "🎵 OFF", "Toca: ON/OFF · Mantén: Estilo Karaoke", footerCyan) {
+            lyricsEnabled = !lyricsEnabled
+            viewModel.state.put("lyrics_enabled", lyricsEnabled.toString())
+            btnLyricsToggle.text = if (lyricsEnabled) "🎵 LETRA" else "🎵 OFF"
+            if (!lyricsEnabled && ::lyricBanner.isInitialized) lyricBanner.visibility = View.GONE
+        }.apply {
+            setOnLongClickListener {
+                showKaraokeOptionsDialog()
+                true
+            }
+        }
         val btnHome = monButton(this, "INICIO ANDROID", "Configurar Mon como inicio de Android", footerPurple) {
             allowTemporaryExternalIntent = true
             if (MonHome.isDefault(this)) {
@@ -502,7 +664,10 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 dpToPx(44)
             ).apply { marginEnd = dpToPx(6) }
         )
-        val footerButtons = listOf(btnAvatarCtrl, btnHldTheme, btnIp, btnLogs, btnCarplayLab, btnHome)
+        val btnKaraokeStyle = monButton(this, "🎤 ESTILO", "Tamaño, fuente, color y tiempo del karaoke", footerCyan) {
+            showKaraokeOptionsDialog()
+        }
+        val footerButtons = listOf(btnAvatarCtrl, btnHldTheme, btnIp, btnLogs, btnCarplayLab, btnLyricsToggle, btnKaraokeStyle, btnHome)
         topBarButtons.clear()
         topBarButtons.addAll(footerButtons)
         footerButtons.forEach { button ->
@@ -627,10 +792,37 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         }
+        obdHudView = CarplayObdHudView(this).apply {
+            visibility = View.GONE
+            setThemeDark(isHldDark)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        karaokeSizeSp = viewModel.state.get("karaoke_size")?.toFloatOrNull()?.coerceIn(13f, 48f) ?: 20f
+        karaokeFont = viewModel.state.get("karaoke_font")?.trim().orEmpty().ifEmpty { "MONO" }
+        karaokeColorHex = viewModel.state.get("karaoke_color")?.trim().orEmpty().ifEmpty { "#2DE2E6" }
+        karaokeOffsetMs = viewModel.state.get("karaoke_offset_ms")?.toIntOrNull()?.coerceIn(-6000, 6000) ?: 0
+        karaokePos = viewModel.state.get("karaoke_pos")?.trim().orEmpty().ifEmpty { "BOTTOM" }
+        karaokeGlow = viewModel.state.get("karaoke_glow")?.let { it == "1" || it.equals("true", true) } ?: false
+        karaokeExitFx = viewModel.state.get("karaoke_exit_fx")?.trim().orEmpty().ifEmpty { "NONE" }
+        lyricBanner = KaraokeSubtitleView(this).apply {
+            visibility = View.GONE
+            elevation = 64f * density
+            setThemeDark(isHldDark)
+            setStyle(karaokeSizeSp, karaokeFont, karaokeColorHex, karaokePos, karaokeGlow, karaokeExitFx)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
         rootLayout.addView(matrixView)
+        rootLayout.addView(obdHudView)
         rootLayout.addView(dialogueBox)
         rootLayout.addView(fallingDialogueView)
         rootLayout.addView(bottomWrapper)
+        rootLayout.addView(lyricBanner)
 
         fun applyResponsiveGeometry(totalW: Int, totalH: Int) {
             if (totalW <= 0 || totalH <= 0) return
@@ -1728,8 +1920,21 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             state = viewModel.state,
             music = music,
             onStatusChange = { isConn, label ->
+                isCarplayLinked = isConn
                 if (isConn) {
                     uiHandler.removeCallbacks(avatarFallbackRunnable)
+                    if (!isAvatarHiddenOnCarplay) {
+                        aloneSinceMs = 0L
+                        soloFxCount = 0
+                        viewModel.state.put("carplay_alone_since_ms", "0")
+                    }
+                } else {
+                    if (aloneSinceMs == 0L) {
+                        aloneSinceMs = System.currentTimeMillis()
+                        viewModel.state.put("carplay_alone_since_ms", aloneSinceMs.toString())
+                    }
+                    if (::obdHudView.isInitialized) obdHudView.visibility = View.GONE
+                    if (::lyricBanner.isInitialized) lyricBanner.visibility = View.GONE
                 }
                 if (::musicPanel.isInitialized) {
                     musicPanel.setVisualizerRemoteOff(isConn)
@@ -1770,8 +1975,13 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 }
             },
             onAvatarVisible = { visible ->
+                isAvatarHiddenOnCarplay = !visible
                 if (::matrixView.isInitialized) {
                     if (!visible) {
+                        if (aloneSinceMs == 0L) {
+                            aloneSinceMs = System.currentTimeMillis()
+                            viewModel.state.put("carplay_alone_since_ms", aloneSinceMs.toString())
+                        }
                         val byePhrases = arrayOf(
                             "Me paso al Galaxy Ultra un rato, ahorita regreso...",
                             "Ahí vengo, voy a invadir tu celular un momento.",
@@ -1781,10 +1991,19 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                             dialogueBox.startDialogue(listOf(byePhrases[(System.currentTimeMillis() % byePhrases.size).toInt()]))
                         }
                         matrixView.playDematerialize {
-                            matrixView.alpha = 0f
+                            matrixView.alpha = 1f
+                            matrixView.setAvatarBodyHidden(true)
+                            if (::obdHudView.isInitialized && isCarplayLinked) {
+                                obdHudView.visibility = View.VISIBLE
+                            }
                         }
                     } else {
+                        aloneSinceMs = 0L
+                        soloFxCount = 0
+                        viewModel.state.put("carplay_alone_since_ms", "0")
+                        if (::obdHudView.isInitialized) obdHudView.visibility = View.GONE
                         matrixView.alpha = 1f
+                        matrixView.setAvatarBodyHidden(false)
                         matrixView.replayMaterialize()
                         val backPhrases = arrayOf(
                             "¡Ya regresé al CarPlay! ¿Qué rola sigue?",
@@ -1810,10 +2029,63 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             onRemoteMischief = { effect, text ->
                 triggerCarplayMischief(effect, text)
             },
-            onObdAura = { rpm, speed, coolant ->
+            onObdAura = { rpm, speed, coolant, batt, ecu ->
                 if (::matrixView.isInitialized) {
                     matrixView.setObdAura(rpm, speed, coolant)
                 }
+                if (::obdHudView.isInitialized) {
+                    obdHudView.setTelemetry(rpm, speed, coolant, batt, ecu)
+                    if (isAvatarHiddenOnCarplay && isCarplayLinked && obdHudView.visibility != View.VISIBLE) {
+                        obdHudView.visibility = View.VISIBLE
+                    }
+                }
+            },
+            onLyricLine = { cur, nxt ->
+                if (::lyricBanner.isInitialized && activeCarplayLyrics.isEmpty()) {
+                    if (!lyricsEnabled || cur.isBlank()) {
+                        lyricBanner.visibility = View.GONE
+                    } else {
+                        lyricBanner.visibility = View.VISIBLE
+                        lyricBanner.setLines(cur, nxt, 0.55f)
+                    }
+                }
+            },
+            onKaraokeStyle = { sz, ft, clr, offMs, pos, glow, exitFx ->
+                karaokeSizeSp = sz.coerceIn(13f, 48f)
+                karaokeFont = ft
+                karaokeColorHex = clr
+                karaokeOffsetMs = offMs.coerceIn(-6000, 6000)
+                karaokePos = pos
+                karaokeGlow = glow
+                karaokeExitFx = exitFx
+                viewModel.state.put("karaoke_size", karaokeSizeSp.toInt().toString())
+                viewModel.state.put("karaoke_font", karaokeFont)
+                viewModel.state.put("karaoke_color", karaokeColorHex)
+                viewModel.state.put("karaoke_offset_ms", karaokeOffsetMs.toString())
+                viewModel.state.put("karaoke_pos", karaokePos)
+                viewModel.state.put("karaoke_glow", if (karaokeGlow) "1" else "0")
+                viewModel.state.put("karaoke_exit_fx", karaokeExitFx)
+                if (::lyricBanner.isInitialized) {
+                    lyricBanner.setStyle(karaokeSizeSp, karaokeFont, karaokeColorHex, karaokePos, karaokeGlow, karaokeExitFx)
+                }
+            },
+            onEmojiFx = { pat, em ->
+                if (::emojiOverlay.isInitialized) {
+                    emojiOverlay.bringToFront()
+                    emojiOverlay.launch(pat, em)
+                }
+            },
+            onLyricsSave = { title, lrcText ->
+                lyricsDb.saveLyrics(title, lrcText, "SCANNER")
+                val curTitle = viewModel.music.currentTitle
+                if (curTitle != null && curTitle.equals(title, ignoreCase = true)) {
+                    activeCarplayLyrics = lyricsDb.parseLrc(lrcText)
+                }
+            },
+            onLyricsShowToggle = { show ->
+                lyricsEnabled = show
+                viewModel.state.put("lyrics_enabled", show.toString())
+                if (!show && ::lyricBanner.isInitialized) lyricBanner.visibility = View.GONE
             },
             onWeatherMode = { rain, night ->
                 if (::asciiBackdrop.isInitialized) {
@@ -1884,8 +2156,21 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             },
             onUiColorShift = { hex, durMs ->
                 applyTemporaryHldColorShift(hex, durMs)
+            },
+            soloStatusProvider = {
+                val now = System.currentTimeMillis()
+                val sec = if (aloneSinceMs > 0L) ((now - aloneSinceMs) / 1000L).coerceAtLeast(0L) else 0L
+                val hid = if (isAvatarHiddenOnCarplay) "1" else "0"
+                val desc = lastSoloFxDesc.replace("|", " ")
+                "$sec|$hid|$desc"
             }
         )
+        aloneSinceMs = viewModel.state.get("carplay_alone_since_ms")?.toLongOrNull() ?: System.currentTimeMillis()
+        if (aloneSinceMs == 0L) aloneSinceMs = System.currentTimeMillis()
+        uiHandler.removeCallbacks(soloFxRunnable)
+        uiHandler.postDelayed(soloFxRunnable, 12_000L)
+        uiHandler.removeCallbacks(localLyricTicker)
+        uiHandler.postDelayed(localLyricTicker, 1_000L)
         carplayLink = link
         link.setLogsEnabled(MonLogger.ENABLED)
         val prevOnChange = music.onChange
@@ -1959,6 +2244,8 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         val border = Color.parseColor(if (isHldDark) "#2C244F" else "#CFC6E6")
         val text = Color.parseColor(if (isDarkText()) "#F0EDFF" else "#19142C")
         if (::screenContainer.isInitialized) screenContainer.setBackgroundColor(bg)
+        if (::obdHudView.isInitialized) obdHudView.setThemeDark(isHldDark)
+        if (::lyricBanner.isInitialized) lyricBanner.setThemeDark(isHldDark)
         if (::asciiBackdrop.isInitialized) asciiBackdrop.setThemeDark(isHldDark)
         if (::fallingDialogueView.isInitialized) fallingDialogueView.setDarkMode(isHldDark)
         if (::dashboard.isInitialized) dashboard.setBackgroundColor(Color.TRANSPARENT)
@@ -2012,6 +2299,135 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             4 -> matrixView.setCustomPalette(if (isHldDark) "#FFB000" else "#A66300", if (isHldDark) "#9E6A03" else "#C98A00", isHldDark)
             else -> matrixView.setCustomPalette(null, null, isHldDark)
         }
+    }
+
+    private fun showKaraokeOptionsDialog() {
+        val d = resources.displayMetrics.density
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((16 * d).toInt(), (12 * d).toInt(), (16 * d).toInt(), (8 * d).toInt())
+        }
+        val szLbl = TextView(this).apply {
+            text = "Tamaño letra: ${karaokeSizeSp.toInt()} sp"
+            textSize = 13f
+        }
+        val seek = android.widget.SeekBar(this).apply {
+            max = 35 // 13..48 sp
+            progress = (karaokeSizeSp.toInt() - 13).coerceIn(0, 35)
+            setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: android.widget.SeekBar?, p: Int, fromUser: Boolean) {
+                    karaokeSizeSp = (13 + p).toFloat()
+                    szLbl.text = "Tamaño letra: ${karaokeSizeSp.toInt()} sp"
+                    if (::lyricBanner.isInitialized) {
+                        lyricBanner.setStyle(karaokeSizeSp, karaokeFont, karaokeColorHex, karaokePos, karaokeGlow, karaokeExitFx)
+                    }
+                }
+                override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {}
+                override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {
+                    viewModel.state.put("karaoke_size", karaokeSizeSp.toInt().toString())
+                }
+            })
+        }
+        val fonts = listOf("MONO", "SANS", "SERIF", "CONDENSED")
+        val btnFont = Button(this).apply {
+            text = "Fuente: $karaokeFont"
+            setOnClickListener {
+                karaokeFont = fonts[(fonts.indexOf(karaokeFont) + 1) % fonts.size]
+                text = "Fuente: $karaokeFont"
+                viewModel.state.put("karaoke_font", karaokeFont)
+                if (::lyricBanner.isInitialized) {
+                    lyricBanner.setStyle(karaokeSizeSp, karaokeFont, karaokeColorHex, karaokePos, karaokeGlow, karaokeExitFx)
+                }
+            }
+        }
+        val colors = listOf("#2DE2E6" to "Cyan", "#FF2A6D" to "Magenta", "#F9C80E" to "Oro", "#00FF41" to "Matrix", "#FFFFFF" to "Blanco")
+        val btnClr = Button(this).apply {
+            val curName = colors.firstOrNull { it.first.equals(karaokeColorHex, true) }?.second ?: karaokeColorHex
+            text = "Color: $curName"
+            setOnClickListener {
+                val idx = colors.indexOfFirst { it.first.equals(karaokeColorHex, true) }
+                val next = colors[(idx + 1) % colors.size]
+                karaokeColorHex = next.first
+                text = "Color: ${next.second}"
+                viewModel.state.put("karaoke_color", karaokeColorHex)
+                if (::lyricBanner.isInitialized) {
+                    lyricBanner.setStyle(karaokeSizeSp, karaokeFont, karaokeColorHex, karaokePos, karaokeGlow, karaokeExitFx)
+                }
+            }
+        }
+        val posOptions = listOf("BOTTOM" to "Abajo", "CENTER" to "Centrada", "TOP" to "Arriba")
+        val btnPos = Button(this).apply {
+            val curLbl = posOptions.firstOrNull { it.first == karaokePos }?.second ?: "Abajo"
+            text = "Posición: $curLbl"
+            setOnClickListener {
+                val idx = posOptions.indexOfFirst { it.first == karaokePos }
+                val next = posOptions[(idx + 1) % posOptions.size]
+                karaokePos = next.first
+                text = "Posición: ${next.second}"
+                viewModel.state.put("karaoke_pos", karaokePos)
+                if (::lyricBanner.isInitialized) {
+                    lyricBanner.setStyle(karaokeSizeSp, karaokeFont, karaokeColorHex, karaokePos, karaokeGlow, karaokeExitFx)
+                }
+            }
+        }
+        val btnGlow = Button(this).apply {
+            text = if (karaokeGlow) "✨ Brillo Neón: ON" else "✨ Brillo Neón: OFF"
+            setOnClickListener {
+                karaokeGlow = !karaokeGlow
+                text = if (karaokeGlow) "✨ Brillo Neón: ON" else "✨ Brillo Neón: OFF"
+                viewModel.state.put("karaoke_glow", if (karaokeGlow) "1" else "0")
+                if (::lyricBanner.isInitialized) {
+                    lyricBanner.setStyle(karaokeSizeSp, karaokeFont, karaokeColorHex, karaokePos, karaokeGlow, karaokeExitFx)
+                }
+            }
+        }
+        val fxOptions = listOf("NONE" to "Normal", "FALL" to "Caída", "EXPLODE" to "Explosión", "SLIDE" to "Deslizar")
+        val btnExitFx = Button(this).apply {
+            val curLbl = fxOptions.firstOrNull { it.first == karaokeExitFx }?.second ?: "Normal"
+            text = "💥 Efecto salida: $curLbl"
+            setOnClickListener {
+                val idx = fxOptions.indexOfFirst { it.first == karaokeExitFx }
+                val next = fxOptions[(idx + 1) % fxOptions.size]
+                karaokeExitFx = next.first
+                text = "💥 Efecto salida: ${next.second}"
+                viewModel.state.put("karaoke_exit_fx", karaokeExitFx)
+                if (::lyricBanner.isInitialized) {
+                    lyricBanner.setStyle(karaokeSizeSp, karaokeFont, karaokeColorHex, karaokePos, karaokeGlow, karaokeExitFx)
+                }
+            }
+        }
+        val offLbl = TextView(this).apply {
+            text = String.format(java.util.Locale.US, "Ajuste tiempo: %+.1f s", karaokeOffsetMs / 1000f)
+            textSize = 13f
+        }
+        val offSeek = android.widget.SeekBar(this).apply {
+            max = 24
+            progress = ((karaokeOffsetMs + 6000) / 500).coerceIn(0, 24)
+            setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: android.widget.SeekBar?, p: Int, fromUser: Boolean) {
+                    karaokeOffsetMs = -6000 + p * 500
+                    offLbl.text = String.format(java.util.Locale.US, "Ajuste tiempo: %+.1f s", karaokeOffsetMs / 1000f)
+                }
+                override fun onStartTrackingTouch(sb: android.widget.SeekBar?) {}
+                override fun onStopTrackingTouch(sb: android.widget.SeekBar?) {
+                    viewModel.state.put("karaoke_offset_ms", karaokeOffsetMs.toString())
+                }
+            })
+        }
+        box.addView(szLbl)
+        box.addView(seek)
+        box.addView(offLbl)
+        box.addView(offSeek)
+        box.addView(btnFont)
+        box.addView(btnClr)
+        box.addView(btnPos)
+        box.addView(btnGlow)
+        box.addView(btnExitFx)
+        android.app.AlertDialog.Builder(this)
+            .setTitle("🎤 Opciones de Karaoke")
+            .setView(box)
+            .setPositiveButton("Listo", null)
+            .show()
     }
 
     private fun showAvatarControlsDialog() {

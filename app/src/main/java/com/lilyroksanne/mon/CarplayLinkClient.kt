@@ -46,7 +46,12 @@ internal class CarplayLinkClient(
     private val onLocalAudioEnergy: (Float) -> Unit = {},
     private val onRemoteMischief: (effect: String, text: String?) -> Unit = { _, _ -> },
     private val onAllowedDances: (Set<String>) -> Unit = {},
-    private val onObdAura: (rpm: Int, speedKmh: Int, coolantC: Int) -> Unit = { _, _, _ -> },
+    private val onObdAura: (rpm: Int, speedKmh: Int, coolantC: Int, batteryV: Float?, ecuOnline: Boolean) -> Unit = { _, _, _, _, _ -> },
+    private val onLyricLine: (current: String, next: String) -> Unit = { _, _ -> },
+    private val onLyricsSave: (title: String, lrcText: String) -> Unit = { _, _ -> },
+    private val onLyricsShowToggle: (Boolean) -> Unit = {},
+    private val onKaraokeStyle: (size: Float, font: String, colorHex: String, offsetMs: Int, pos: String, glow: Boolean, exitFx: String) -> Unit = { _, _, _, _, _, _, _ -> },
+    private val onEmojiFx: (pattern: String, emojis: String) -> Unit = { _, _ -> },
     private val onWeatherMode: (isRain: Boolean, isNight: Boolean) -> Unit = { _, _ -> },
     private val onPingPongText: (String) -> Unit = {},
     private val onNoteFly: () -> Unit = {},
@@ -58,7 +63,8 @@ internal class CarplayLinkClient(
     private val onAvatarDensity: (Int) -> Unit = {},
     private val onAsciiCharset: (String) -> Unit = {},
     private val onAsciiShape: (String, Boolean, String) -> Unit = { _, _, _ -> },
-    private val onUiColorShift: (String, Long) -> Unit = { _, _ -> }
+    private val onUiColorShift: (String, Long) -> Unit = { _, _ -> },
+    private val soloStatusProvider: () -> String = { "0|0|ninguno" }
 ) {
     companion object {
         const val PORT = 8790
@@ -91,6 +97,9 @@ internal class CarplayLinkClient(
     private val posTicker = object : Runnable {
         override fun run() {
             if (running && connected) {
+                if (music.syncFromDeviceVolume()) {
+                    sendStateSnapshot()
+                }
                 if (music.isActive) {
                     val pos = music.currentPositionMs
                     val dur = music.durationMs
@@ -262,6 +271,11 @@ internal class CarplayLinkClient(
         worker = null
     }
 
+    fun sendLyricsHave(title: String) {
+        if (!connected || title.isBlank()) return
+        thread(name = "SendLyricsHave") { sendLine("LYRICS_HAVE|${title.replace("|", " ")}") }
+    }
+
     fun sendTracksSnapshot() {
         if (!connected) return
         mainHandler.post {
@@ -275,6 +289,7 @@ internal class CarplayLinkClient(
                 })
             }
             thread(name = "SendTracks") {
+                sendLine("SOLO_STATUS|${soloStatusProvider()}")
                 sendLine("TRACKS|$arr")
             }
         }
@@ -458,7 +473,48 @@ internal class CarplayLinkClient(
                 val r = parts.getOrNull(1)?.toIntOrNull() ?: 0
                 val s = parts.getOrNull(2)?.toIntOrNull() ?: 0
                 val c = parts.getOrNull(3)?.toIntOrNull() ?: 0
-                mainHandler.post { onObdAura(r, s, c) }
+                val batt = parts.getOrNull(4)?.toFloatOrNull()
+                val ecu = parts.getOrNull(5) == "1"
+                mainHandler.post { onObdAura(r, s, c, batt, ecu) }
+            }
+            line.startsWith("LYRIC|") -> {
+                val parts = line.split("|", limit = 3)
+                val cur = parts.getOrNull(1)?.trim().orEmpty()
+                val nxt = parts.getOrNull(2)?.trim().orEmpty()
+                mainHandler.post { onLyricLine(cur, nxt) }
+            }
+            line.startsWith("LYRICS_SAVE|") -> {
+                val parts = line.split("|", limit = 3)
+                val title = parts.getOrNull(1)?.trim().orEmpty()
+                val b64 = parts.getOrNull(2)?.trim().orEmpty()
+                if (title.isNotEmpty() && b64.isNotEmpty()) {
+                    val decoded = runCatching {
+                        String(Base64.decode(b64, Base64.DEFAULT), Charsets.UTF_8)
+                    }.getOrDefault("")
+                    if (decoded.isNotEmpty()) {
+                        mainHandler.post { onLyricsSave(title, decoded) }
+                        thread(name = "SendLyricsHave") { sendLine("LYRICS_HAVE|$title") }
+                    }
+                }
+            }
+            line == "LYRICS_SHOW:1" -> mainHandler.post { onLyricsShowToggle(true) }
+            line == "LYRICS_SHOW:0" -> mainHandler.post { onLyricsShowToggle(false) }
+            line.startsWith("KARAOKE_STYLE|") -> {
+                val parts = line.split("|")
+                val sz = parts.getOrNull(1)?.toFloatOrNull() ?: 20f
+                val ft = parts.getOrNull(2)?.trim().orEmpty().ifEmpty { "MONO" }
+                val clr = parts.getOrNull(3)?.trim().orEmpty().ifEmpty { "#2DE2E6" }
+                val offMs = parts.getOrNull(4)?.toIntOrNull() ?: 0
+                val pos = parts.getOrNull(5)?.trim().orEmpty().ifEmpty { "BOTTOM" }
+                val glow = parts.getOrNull(6)?.trim()?.let { it == "1" || it.equals("true", true) } ?: false
+                val exitFx = parts.getOrNull(7)?.trim().orEmpty().ifEmpty { "NONE" }
+                mainHandler.post { onKaraokeStyle(sz, ft, clr, offMs, pos, glow, exitFx) }
+            }
+            line.startsWith("EMOJI_FX|") -> {
+                val parts = line.split("|", limit = 3)
+                val pat = parts.getOrNull(1)?.trim().orEmpty().ifEmpty { "RAIN" }
+                val em = parts.getOrNull(2)?.trim().orEmpty().ifEmpty { "PARTY" }
+                mainHandler.post { onEmojiFx(pat, em) }
             }
             line.startsWith("WEATHER|") -> {
                 val parts = line.split("|")
