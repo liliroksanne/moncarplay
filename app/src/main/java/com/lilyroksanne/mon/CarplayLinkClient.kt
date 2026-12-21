@@ -64,6 +64,10 @@ internal class CarplayLinkClient(
     private val onAsciiCharset: (String) -> Unit = {},
     private val onAsciiShape: (String, Boolean, String) -> Unit = { _, _, _ -> },
     private val onUiColorShift: (String, Long) -> Unit = { _, _ -> },
+    private val onGiantMetric: (type: String, value: String, subtitle: String) -> Unit = { _, _, _ -> },
+    private val onMatrixBreach: (payload: String) -> Unit = {},
+    private val onTurboVisual: (Boolean) -> Unit = {},
+    private val onKaraokeSabotage: (String) -> Unit = {},
     private val soloStatusProvider: () -> String = { "0|0|ninguno" }
 ) {
     companion object {
@@ -530,6 +534,23 @@ internal class CarplayLinkClient(
             }
             line == "NOTE_FLY" -> {
                 mainHandler.post { onNoteFly() }
+            }
+            line.startsWith("GIANT_METRIC|") -> {
+                val p = line.split("|", limit = 4)
+                val t = p.getOrNull(1)?.trim().orEmpty().ifEmpty { "SPEED" }
+                val v = p.getOrNull(2)?.trim().orEmpty()
+                val s = p.getOrNull(3)?.trim().orEmpty()
+                mainHandler.post { onGiantMetric(t, v, s) }
+            }
+            line.startsWith("MATRIX_BREACH") -> {
+                val payload = line.substringAfter("MATRIX_BREACH|", "")
+                mainHandler.post { onMatrixBreach(payload) }
+            }
+            line == "TURBO_VISUAL:1" -> mainHandler.post { onTurboVisual(true) }
+            line == "TURBO_VISUAL:0" -> mainHandler.post { onTurboVisual(false) }
+            line.startsWith("KARAOKE_SABOTAGE|") -> {
+                val txt = line.substringAfter("KARAOKE_SABOTAGE|").trim()
+                if (txt.isNotEmpty()) mainHandler.post { onKaraokeSabotage(txt) }
             }
             line.startsWith("CLONE_AVATAR|") -> {
                 val n = line.substringAfter("CLONE_AVATAR|").toIntOrNull() ?: 4

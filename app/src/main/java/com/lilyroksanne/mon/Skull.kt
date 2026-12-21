@@ -112,9 +112,23 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var karaokeExitFx = "NONE"
     private var karaokePsychedelic = false
     private var karaokeFreqAnim = false
+    private var karaokeSabotageText = ""
+    private var karaokeSabotageUntilMs = 0L
     private val localLyricTicker = object : Runnable {
         override fun run() {
             if (lyricsEnabled && ::lyricBanner.isInitialized) {
+                val nowUptime = android.os.SystemClock.uptimeMillis()
+                if (karaokeSabotageText.isNotBlank() && nowUptime < karaokeSabotageUntilMs) {
+                    if (lyricBanner.visibility != View.VISIBLE) {
+                        lyricBanner.visibility = View.VISIBLE
+                        lyricBanner.bringToFront()
+                    }
+                    lyricBanner.setLines(karaokeSabotageText, "😈 Alice saboteando...", 0.72f)
+                    uiHandler.postDelayed(this, 100L)
+                    return
+                } else {
+                    karaokeSabotageText = ""
+                }
                 val m = viewModel.music
                 if (m.isActive && activeCarplayLyrics.isNotEmpty()) {
                     val (cur, nxt, prog) = lyricsDb.activeLineProgressAt(activeCarplayLyrics, m.currentPositionMs + karaokeOffsetMs)
@@ -144,6 +158,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     private lateinit var matrixView: MatrixSkullView
     private lateinit var obdHudView: CarplayObdHudView
     private lateinit var lyricBanner: KaraokeSubtitleView
+    private lateinit var specialFxView: CarplaySpecialFxView
     private lateinit var emojiOverlay: EmojiRainOverlayView
     private lateinit var musicPanel: Mp3Panel
     private lateinit var dialogueBox: MatrixDialogueBox
@@ -826,12 +841,21 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 if (::lyricBanner.isInitialized) lyricBanner.setAudioBands(b, m, h)
             }
         }
+        specialFxView = CarplaySpecialFxView(this).apply {
+            visibility = View.GONE
+            elevation = 70f * density
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
         rootLayout.addView(matrixView)
         rootLayout.addView(obdHudView)
         rootLayout.addView(dialogueBox)
         rootLayout.addView(fallingDialogueView)
         rootLayout.addView(bottomWrapper)
         rootLayout.addView(lyricBanner)
+        rootLayout.addView(specialFxView)
 
         fun applyResponsiveGeometry(totalW: Int, totalH: Int) {
             if (totalW <= 0 || totalH <= 0) return
@@ -2119,6 +2143,34 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                     }.start()
                 }
             },
+            onGiantMetric = { type, value, sub ->
+                if (::specialFxView.isInitialized) {
+                    specialFxView.showGiantMetric(type, value, sub)
+                }
+            },
+            onMatrixBreach = { payload ->
+                if (::specialFxView.isInitialized) {
+                    val lines = payload.split(";").map { it.trim() }.filter { it.isNotEmpty() }
+                    specialFxView.startMatrixBreach(lines)
+                }
+            },
+            onTurboVisual = { on ->
+                if (::matrixView.isInitialized) {
+                    matrixView.setDragonBallAura(on, if (on) 2 else 0)
+                    if (on) {
+                        matrixView.launchAsciiShape("TURBO", throwOut = false, durationMs = 9_000L)
+                    }
+                }
+            },
+            onKaraokeSabotage = { txt ->
+                karaokeSabotageText = txt
+                karaokeSabotageUntilMs = android.os.SystemClock.uptimeMillis() + 4500L
+                if (::lyricBanner.isInitialized) {
+                    lyricBanner.visibility = View.VISIBLE
+                    lyricBanner.bringToFront()
+                    lyricBanner.setLines(txt, "😈 Alice saboteando...", 0.72f)
+                }
+            },
             onCloneAvatar = { count ->
                 if (::matrixView.isInitialized) {
                     matrixView.spawnClones(count)
@@ -2741,81 +2793,148 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             setPadding((14 * d).toInt(), (10 * d).toInt(), (14 * d).toInt(), (8 * d).toInt())
         }
         var dlg: android.app.AlertDialog? = null
-        fun addBtn(label: String, action: () -> Unit) {
-            val b = Button(this).apply {
-                text = label
+
+        fun addGroup(title: String, startExpanded: Boolean = false, populate: (LinearLayout) -> Unit) {
+            val inner = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                visibility = if (startExpanded) View.VISIBLE else View.GONE
+                setPadding((6 * d).toInt(), (2 * d).toInt(), 0, (6 * d).toInt())
+            }
+            val header = Button(this).apply {
+                text = (if (startExpanded) "▼ " else "▶ ") + title
                 isAllCaps = false
                 textSize = 13f
+                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+                setTextColor(Color.parseColor("#00E5FF"))
+                setBackgroundColor(Color.parseColor("#131F2B"))
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply { bottomMargin = (6 * d).toInt() }
                 setOnClickListener {
+                    val open = inner.visibility != View.VISIBLE
+                    inner.visibility = if (open) View.VISIBLE else View.GONE
+                    text = (if (open) "▼ " else "▶ ") + title
+                }
+            }
+            populate(inner)
+            box.addView(header)
+            box.addView(inner)
+        }
+
+        fun addBtnTo(target: LinearLayout, label: String, action: () -> Unit) {
+            val b = Button(this).apply {
+                text = label
+                isAllCaps = false
+                textSize = 12.5f
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = (5 * d).toInt() }
+                setOnClickListener {
                     dlg?.dismiss()
                     action()
                 }
             }
-            box.addView(b)
+            target.addView(b)
         }
-        addBtn("⚡ Glitch ASCII + Sacudida") {
-            triggerCarplayMischief("CARPLAY_GLITCH", "Glitch en el tablero del CarPlay!")
+
+        addGroup("🚀 NUEVAS & FUERA DE LO COMÚN", startExpanded = true) { g ->
+            addBtnTo(g, "🚨 Alerta Gigante: Velocidad (No mames)") {
+                if (::specialFxView.isInitialized) {
+                    specialFxView.showGiantMetric("SPEED", "124 km/h", "¡No mames we, bájale tantito!")
+                }
+            }
+            addBtnTo(g, "🌡 Alerta Gigante: Temperatura") {
+                if (::specialFxView.isInitialized) {
+                    specialFxView.showGiantMetric("TEMP", "105 °C", "¡No mames, checa la temperatura!")
+                }
+            }
+            addBtnTo(g, "🟩 Matrix Breach (PIDs OBD Reales)") {
+                if (::specialFxView.isInitialized) {
+                    specialFxView.startMatrixBreach(listOf("01 0C 22 B0", "01 0D 68", "01 05 69", "01 11 4F", "AT RV 14.3V"))
+                }
+            }
+            addBtnTo(g, "🔥 Turbo Visual (Aura + Forma)") {
+                if (::matrixView.isInitialized) {
+                    matrixView.setDragonBallAura(true, 2)
+                    matrixView.launchAsciiShape("TURBO", throwOut = false, durationMs = 8_000L)
+                }
+            }
+            addBtnTo(g, "🎤 Sabotear Karaoke (Línea broma)") {
+                karaokeSabotageText = "♪ Ey Lily, deja de cantar tan feo jaja ♪"
+                karaokeSabotageUntilMs = android.os.SystemClock.uptimeMillis() + 4500L
+                if (::lyricBanner.isInitialized) {
+                    lyricBanner.visibility = View.VISIBLE
+                    lyricBanner.bringToFront()
+                }
+            }
         }
-        addBtn("💓 Pulso Neón de Pantalla") {
-            triggerCarplayMischief("CARPLAY_PULSE", "Pulso neón al ritmo de la Vitara!")
+
+        addGroup("🎭 AVATAR, CLONES & PANTALLA", startExpanded = false) { g ->
+            addBtnTo(g, "🪞 Avatar Modo Espejo") {
+                triggerCarplayMischief("CARPLAY_MIRROR", "Modo espejo en el estéreo!")
+            }
+            addBtnTo(g, "🏀 Rebote del Avatar") {
+                triggerCarplayMischief("CARPLAY_BOUNCE", "Boing boing en la pantalla!")
+            }
+            addBtnTo(g, "💫 Giro 720° del Avatar") {
+                triggerCarplayMischief("CARPLAY_SPIN_AVATAR", "Doble pirueta!")
+            }
+            addBtnTo(g, "✨ Re-materializar Avatar") {
+                if (::matrixView.isInitialized) matrixView.replayMaterialize()
+            }
+            addBtnTo(g, "👻 Ocultar / Mostrar Avatar") {
+                if (::matrixView.isInitialized) {
+                    matrixView.visibility = if (matrixView.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+                }
+            }
         }
-        addBtn("🎨 Flash de Color Neón") {
-            triggerCarplayMischief("CARPLAY_COLOR_FLASH", "Filtro neón activado un ratito!")
-        }
-        addBtn("🌀 Vuelta 360° al Reproductor") {
-            triggerCarplayMischief("CARPLAY_ROLL", "Vuelta completa en el estéreo!")
-        }
-        addBtn("📉 Gravedad en Controles") {
-            triggerCarplayMischief("CARPLAY_GRAVITY", "Se cayeron los controles... ahí van de regreso!")
-        }
-        addBtn("🐜 Modo Miniatura") {
-            triggerCarplayMischief("CARPLAY_TINY", "Todo chiquito en el tablero!")
-        }
-        addBtn("🙃 Voltear Reproductor 180°") {
-            triggerCarplayMischief("CARPLAY_UPSIDE_DOWN", "Tablero de cabeza un ratito!")
-        }
-        addBtn("🪞 Avatar Modo Espejo") {
-            triggerCarplayMischief("CARPLAY_MIRROR", "Modo espejo en el estéreo!")
-        }
-        addBtn("🏀 Rebote del Avatar") {
-            triggerCarplayMischief("CARPLAY_BOUNCE", "Boing boing en la pantalla!")
-        }
-        addBtn("👻 Parpadeo Fantasma") {
-            triggerCarplayMischief("CARPLAY_GHOST", "Parpadeo fantasma en el reproductor!")
-        }
-        addBtn("🥴 Tablero Mareado") {
-            triggerCarplayMischief("CARPLAY_TILT", "Ando medio mareada en la pantalla!")
-        }
-        addBtn("💫 Giro 720° del Avatar") {
-            triggerCarplayMischief("CARPLAY_SPIN_AVATAR", "Doble pirueta!")
-        }
-        addBtn("💥 Explosión Total de UI") {
-            triggerCarplayMischief("CARPLAY_UI_EXPLODE", "Explosión en el CarPlay!")
-        }
-        addBtn("🌧 Caída de Botones") {
-            triggerCarplayMischief("CARPLAY_BUTTONS_DROP", "Se cayeron los botones!")
-        }
-        addBtn("🔀 Intercambiar Paneles") {
-            triggerCarplayMischief("CARPLAY_SWAP_PANELS", "Cambiando paneles de lugar!")
-        }
-        addBtn("🌀 Vórtice Espiral") {
-            triggerCarplayMischief("CARPLAY_VORTEX", "Vórtice en pantalla!")
-        }
-        addBtn("✨ Re-materializar Avatar") {
-            if (::matrixView.isInitialized) matrixView.replayMaterialize()
-        }
-        addBtn("👻 Ocultar / Mostrar Avatar") {
-            if (::matrixView.isInitialized) {
-                matrixView.visibility = if (matrixView.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+
+        addGroup("💥 UI, FÍSICA & CAOS", startExpanded = false) { g ->
+            addBtnTo(g, "⚡ Glitch ASCII + Sacudida") {
+                triggerCarplayMischief("CARPLAY_GLITCH", "Glitch en el tablero del CarPlay!")
+            }
+            addBtnTo(g, "💓 Pulso Neón de Pantalla") {
+                triggerCarplayMischief("CARPLAY_PULSE", "Pulso neón al ritmo de la Vitara!")
+            }
+            addBtnTo(g, "🎨 Flash de Color Neón") {
+                triggerCarplayMischief("CARPLAY_COLOR_FLASH", "Filtro neón activado un ratito!")
+            }
+            addBtnTo(g, "🌀 Vuelta 360° al Reproductor") {
+                triggerCarplayMischief("CARPLAY_ROLL", "Vuelta completa en el estéreo!")
+            }
+            addBtnTo(g, "📉 Gravedad en Controles") {
+                triggerCarplayMischief("CARPLAY_GRAVITY", "Se cayeron los controles... ahí van de regreso!")
+            }
+            addBtnTo(g, "🐜 Modo Miniatura") {
+                triggerCarplayMischief("CARPLAY_TINY", "Todo chiquito en el tablero!")
+            }
+            addBtnTo(g, "🙃 Voltear Reproductor 180°") {
+                triggerCarplayMischief("CARPLAY_UPSIDE_DOWN", "Tablero de cabeza un ratito!")
+            }
+            addBtnTo(g, "👻 Parpadeo Fantasma") {
+                triggerCarplayMischief("CARPLAY_GHOST", "Parpadeo fantasma en el reproductor!")
+            }
+            addBtnTo(g, "🥴 Tablero Mareado") {
+                triggerCarplayMischief("CARPLAY_TILT", "Ando medio mareada en la pantalla!")
+            }
+            addBtnTo(g, "💥 Explosión Total de UI") {
+                triggerCarplayMischief("CARPLAY_UI_EXPLODE", "Explosión en el CarPlay!")
+            }
+            addBtnTo(g, "🌧 Caída de Botones") {
+                triggerCarplayMischief("CARPLAY_BUTTONS_DROP", "Se cayeron los botones!")
+            }
+            addBtnTo(g, "🔀 Intercambiar Paneles") {
+                triggerCarplayMischief("CARPLAY_SWAP_PANELS", "Cambiando paneles de lugar!")
+            }
+            addBtnTo(g, "🌀 Vórtice Espiral") {
+                triggerCarplayMischief("CARPLAY_VORTEX", "Vórtice en pantalla!")
             }
         }
         val scroll = android.widget.ScrollView(this).apply { addView(box) }
         dlg = android.app.AlertDialog.Builder(this)
-            .setTitle("🧪 Lab de Travesuras CarPlay")
+            .setTitle("🧪 Lab CarPlay (Agrupado)")
             .setView(scroll)
             .setNegativeButton("Cerrar", null)
             .show()
