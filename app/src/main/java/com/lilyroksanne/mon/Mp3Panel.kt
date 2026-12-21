@@ -89,6 +89,10 @@ internal class Mp3Panel(
     private val statusHeader = CyberStatusHeader(context)
     private val visualizer = CyberVisualizerView(context, limitedMemory)
 
+    fun setOnAudioBands(cb: ((bass: Float, mid: Float, high: Float) -> Unit)?) {
+        visualizer.onAudioBands = cb
+    }
+
     private val factButton = cyberButton("DATO", "Buscar un dato de la rola", neonCyan, onFactTap)
     private val equalizerButton = cyberButton("EQ", "Abrir ecualizador", neonCyan, ::showEqualizer)
     private val shuffleButton = cyberButton("ALEATORIO", "Activar aleatorio", neonPurple) { music.toggleShuffle() }

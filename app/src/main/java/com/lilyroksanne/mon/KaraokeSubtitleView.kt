@@ -3,7 +3,9 @@ package com.lilyroksanne.mon
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
 import android.graphics.Paint
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.os.SystemClock
 import android.view.View
@@ -13,8 +15,8 @@ import kotlin.random.Random
 
 /**
  * Subtítulos flotantes estilo Karaoke (sin caja de diálogo) con barrido progresivo,
- * posición configurable (BOTTOM / CENTER / TOP), brillo neón y efectos de salida
- * (FALL, EXPLODE, SLIDE) cuando pasa cada línea.
+ * posición configurable (BOTTOM / CENTER / TOP), brillo neón, modo psicodélico,
+ * animación por frecuencias (estirar/alargar/agrandar/achicar) y efectos de salida.
  */
 internal class KaraokeSubtitleView(context: Context) : View(context) {
 
@@ -42,6 +44,12 @@ internal class KaraokeSubtitleView(context: Context) : View(context) {
     private var posMode: String = "BOTTOM" // BOTTOM, CENTER, TOP
     private var glowEnabled: Boolean = false
     private var exitFxMode: String = "NONE" // NONE, FALL, EXPLODE, SLIDE
+    private var psychedelicEnabled: Boolean = false
+    private var freqAnimEnabled: Boolean = false
+
+    private var bassLevel = 0f
+    private var midLevel = 0f
+    private var highLevel = 0f
 
     private val exitGlyphs = mutableListOf<ExitGlyph>()
     private var lastFrameMs = 0L
@@ -73,13 +81,26 @@ internal class KaraokeSubtitleView(context: Context) : View(context) {
         invalidate()
     }
 
+    fun setAudioBands(bass: Float, mid: Float, high: Float) {
+        if (!freqAnimEnabled) return
+        // Ataque rápido, caída suave para que estire/alargue con punch
+        bassLevel = (bassLevel * 0.45f + bass.coerceIn(0f, 1f) * 0.55f)
+        midLevel = (midLevel * 0.5f + mid.coerceIn(0f, 1f) * 0.5f)
+        highLevel = (highLevel * 0.5f + high.coerceIn(0f, 1f) * 0.5f)
+        if (visibility == VISIBLE && currentLine.isNotBlank()) {
+            invalidate()
+        }
+    }
+
     fun setStyle(
         size: Float,
         font: String,
         colorHex: String,
         position: String = posMode,
         glow: Boolean = glowEnabled,
-        exitFx: String = exitFxMode
+        exitFx: String = exitFxMode,
+        psychedelic: Boolean = psychedelicEnabled,
+        freqAnim: Boolean = freqAnimEnabled
     ) {
         sizeSp = size.coerceIn(13f, 48f)
         fontKey = font.uppercase(java.util.Locale.ROOT)
@@ -92,6 +113,13 @@ internal class KaraokeSubtitleView(context: Context) : View(context) {
         glowEnabled = glow
         exitFxMode = exitFx.uppercase(java.util.Locale.ROOT).let {
             if (it == "FALL" || it == "EXPLODE" || it == "SLIDE" || it == "NONE") it else "NONE"
+        }
+        psychedelicEnabled = psychedelic
+        freqAnimEnabled = freqAnim
+        if (!freqAnimEnabled) {
+            bassLevel = 0f
+            midLevel = 0f
+            highLevel = 0f
         }
         applyTypeface()
         invalidate()
@@ -123,6 +151,11 @@ internal class KaraokeSubtitleView(context: Context) : View(context) {
         invalidate()
     }
 
+    private fun psychedelicColorAt(offsetDeg: Float, nowMs: Long): Int {
+        val hue = (((nowMs % 3200L) / 3200f) * 360f + offsetDeg) % 360f
+        return Color.HSVToColor(floatArrayOf(hue, 0.92f, 1f))
+    }
+
     private fun spawnExitEffect(oldLine: String) {
         val w = width.toFloat()
         val h = height.toFloat()
@@ -138,12 +171,14 @@ internal class KaraokeSubtitleView(context: Context) : View(context) {
         val chars = oldLine.toCharArray()
         val stepX = if (chars.isNotEmpty()) totalW / chars.size else 12f * d
         val rng = Random.Default
+        val nowMs = SystemClock.uptimeMillis()
 
         if (exitGlyphs.size > 120) exitGlyphs.clear()
         for (i in chars.indices) {
             val ch = chars[i].toString()
             if (ch.isBlank()) continue
             val cx = startX + (i + 0.5f) * stepX
+            val glyphCol = if (psychedelicEnabled) psychedelicColorAt(i * 28f, nowMs) else activeCol
             when (exitFxMode) {
                 "FALL" -> exitGlyphs.add(
                     ExitGlyph(
@@ -156,7 +191,7 @@ internal class KaraokeSubtitleView(context: Context) : View(context) {
                         vrot = (rng.nextFloat() - 0.5f) * 320f,
                         scale = 1f,
                         alpha = 1f,
-                        color = activeCol
+                        color = glyphCol
                     )
                 )
                 "EXPLODE" -> {
@@ -173,7 +208,7 @@ internal class KaraokeSubtitleView(context: Context) : View(context) {
                             vrot = (rng.nextFloat() - 0.5f) * 520f,
                             scale = 1.08f,
                             alpha = 1f,
-                            color = activeCol
+                            color = glyphCol
                         )
                     )
                 }
@@ -188,12 +223,12 @@ internal class KaraokeSubtitleView(context: Context) : View(context) {
                         vrot = 0f,
                         scale = 0.96f,
                         alpha = 1f,
-                        color = activeCol
+                        color = glyphCol
                     )
                 )
             }
         }
-        lastFrameMs = SystemClock.uptimeMillis()
+        lastFrameMs = nowMs
     }
 
     private fun computeBaseY(h: Float, d: Float, hasNext: Boolean): Float {
@@ -211,6 +246,7 @@ internal class KaraokeSubtitleView(context: Context) : View(context) {
         val h = height.toFloat()
         if (w <= 20f || h <= 20f) return
 
+        val now = SystemClock.uptimeMillis()
         val d = resources.displayMetrics.density
         val textPx = sizeSp * d
         paintBase.textSize = textPx
@@ -218,38 +254,74 @@ internal class KaraokeSubtitleView(context: Context) : View(context) {
         paintGlow.textSize = textPx
         paintNext.textSize = (textPx * 0.65f).coerceIn(11f * d, 24f * d)
 
-        val activeCol = runCatching { Color.parseColor(activeColorHex) }.getOrElse { Color.parseColor("#2DE2E6") }
+        val baseActiveCol = runCatching { Color.parseColor(activeColorHex) }.getOrElse { Color.parseColor("#2DE2E6") }
+        val activeCol = if (psychedelicEnabled) psychedelicColorAt(0f, now) else baseActiveCol
         val baseCol = if (isDark) Color.argb(150, 235, 232, 255) else Color.argb(150, 25, 20, 44)
         val shadowCol = if (isDark) Color.argb(220, 8, 6, 18) else Color.argb(195, 248, 246, 255)
 
         if (currentLine.isNotBlank()) {
-            paintBase.color = baseCol
-            paintBase.setShadowLayer(4f * d, 0f, 1.5f * d, shadowCol)
-
-            paintActive.color = if (glowEnabled) Color.WHITE else activeCol
-            paintActive.setShadowLayer(
-                if (glowEnabled) 18f * d else 5f * d,
-                0f,
-                if (glowEnabled) 0f else 1.5f * d,
-                if (glowEnabled) activeCol else shadowCol
-            )
-            paintGlow.color = activeCol
-            paintGlow.setShadowLayer(22f * d, 0f, 0f, activeCol)
-
-            paintNext.color = if (isDark) Color.argb(140, 200, 195, 230) else Color.argb(140, 55, 45, 85)
-            paintNext.setShadowLayer(3f * d, 0f, 1f * d, shadowCol)
-
             val cx = w * 0.5f
             val baseY = computeBaseY(h, d, nextLine.isNotBlank())
-
             val textW = paintBase.measureText(currentLine).coerceAtMost(w - 24f * d)
             val leftX = cx - textW * 0.5f
             val splitX = leftX + textW * sweepProgress
 
+            paintBase.color = baseCol
+            paintBase.setShadowLayer(4f * d, 0f, 1.5f * d, shadowCol)
+
+            if (psychedelicEnabled) {
+                val c1 = psychedelicColorAt(0f, now)
+                val c2 = psychedelicColorAt(95f, now)
+                val c3 = psychedelicColorAt(190f, now)
+                val c4 = psychedelicColorAt(285f, now)
+                val shader = LinearGradient(
+                    leftX, baseY, leftX + textW.coerceAtLeast(40f * d), baseY,
+                    intArrayOf(c1, c2, c3, c4), null, Shader.TileMode.CLAMP
+                )
+                paintActive.shader = shader
+                paintGlow.shader = shader
+                paintActive.setShadowLayer(
+                    if (glowEnabled) 20f * d else 7f * d,
+                    0f, 0f, c2
+                )
+                paintGlow.setShadowLayer(24f * d, 0f, 0f, c1)
+            } else {
+                paintActive.shader = null
+                paintGlow.shader = null
+                val glowRadius = (if (glowEnabled) 18f else 5f) + (if (freqAnimEnabled) highLevel * 12f else 0f)
+                paintActive.color = if (glowEnabled) Color.WHITE else activeCol
+                paintActive.setShadowLayer(
+                    glowRadius * d,
+                    0f,
+                    if (glowEnabled) 0f else 1.5f * d,
+                    if (glowEnabled) activeCol else shadowCol
+                )
+                paintGlow.color = activeCol
+                paintGlow.setShadowLayer((22f + highLevel * 10f) * d, 0f, 0f, activeCol)
+            }
+
+            paintNext.color = if (psychedelicEnabled) {
+                Color.argb(175, Color.red(psychedelicColorAt(160f, now)), Color.green(psychedelicColorAt(160f, now)), Color.blue(psychedelicColorAt(160f, now)))
+            } else if (isDark) {
+                Color.argb(140, 200, 195, 230)
+            } else {
+                Color.argb(140, 55, 45, 85)
+            }
+            paintNext.setShadowLayer(3f * d, 0f, 1f * d, shadowCol)
+
+            // Transformación por frecuencias (estirar/alargar/agrandar/achicar con la música)
+            val sx = if (freqAnimEnabled) (0.94f + midLevel * 0.34f + bassLevel * 0.14f) else 1f
+            val sy = if (freqAnimEnabled) (0.92f + bassLevel * 0.48f - midLevel * 0.08f) else 1f
+            val bounceY = if (freqAnimEnabled) (-bassLevel * 7f * d) else 0f
+
+            canvas.save()
+            canvas.translate(0f, bounceY)
+            canvas.scale(sx, sy, cx, baseY)
+
             canvas.drawText(currentLine, cx, baseY, paintBase)
             canvas.save()
             canvas.clipRect(0f, 0f, splitX, h)
-            if (glowEnabled) {
+            if (glowEnabled || psychedelicEnabled) {
                 canvas.drawText(currentLine, cx, baseY, paintGlow)
             }
             canvas.drawText(currentLine, cx, baseY, paintActive)
@@ -258,11 +330,15 @@ internal class KaraokeSubtitleView(context: Context) : View(context) {
             if (nextLine.isNotBlank()) {
                 canvas.drawText(nextLine, cx, baseY + (textPx * 0.85f).coerceAtLeast(18f * d), paintNext)
             }
+            canvas.restore()
+
+            if (psychedelicEnabled) {
+                postInvalidateOnAnimation()
+            }
         }
 
         // Animar partículas/letras de salida
         if (exitGlyphs.isNotEmpty()) {
-            val now = SystemClock.uptimeMillis()
             val dt = ((now - lastFrameMs).coerceIn(8L, 45L)) / 1000f
             lastFrameMs = now
             val gravity = when (exitFxMode) {
@@ -289,7 +365,7 @@ internal class KaraokeSubtitleView(context: Context) : View(context) {
                     Color.green(g.color),
                     Color.blue(g.color)
                 )
-                if (glowEnabled) {
+                if (glowEnabled || psychedelicEnabled) {
                     paintParticle.setShadowLayer(12f * d, 0f, 0f, g.color)
                 } else {
                     paintParticle.setShadowLayer(3f * d, 0f, 1f * d, shadowCol)

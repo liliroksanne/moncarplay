@@ -50,7 +50,7 @@ internal class CarplayLinkClient(
     private val onLyricLine: (current: String, next: String) -> Unit = { _, _ -> },
     private val onLyricsSave: (title: String, lrcText: String) -> Unit = { _, _ -> },
     private val onLyricsShowToggle: (Boolean) -> Unit = {},
-    private val onKaraokeStyle: (size: Float, font: String, colorHex: String, offsetMs: Int, pos: String, glow: Boolean, exitFx: String) -> Unit = { _, _, _, _, _, _, _ -> },
+    private val onKaraokeStyle: (size: Float, font: String, colorHex: String, offsetMs: Int, pos: String, glow: Boolean, exitFx: String, psychedelic: Boolean, freqAnim: Boolean) -> Unit = { _, _, _, _, _, _, _, _, _ -> },
     private val onEmojiFx: (pattern: String, emojis: String) -> Unit = { _, _ -> },
     private val onWeatherMode: (isRain: Boolean, isNight: Boolean) -> Unit = { _, _ -> },
     private val onPingPongText: (String) -> Unit = {},
@@ -508,7 +508,9 @@ internal class CarplayLinkClient(
                 val pos = parts.getOrNull(5)?.trim().orEmpty().ifEmpty { "BOTTOM" }
                 val glow = parts.getOrNull(6)?.trim()?.let { it == "1" || it.equals("true", true) } ?: false
                 val exitFx = parts.getOrNull(7)?.trim().orEmpty().ifEmpty { "NONE" }
-                mainHandler.post { onKaraokeStyle(sz, ft, clr, offMs, pos, glow, exitFx) }
+                val psy = parts.getOrNull(8)?.trim()?.let { it == "1" || it.equals("true", true) } ?: false
+                val freqAnim = parts.getOrNull(9)?.trim()?.let { it == "1" || it.equals("true", true) } ?: false
+                mainHandler.post { onKaraokeStyle(sz, ft, clr, offMs, pos, glow, exitFx, psy, freqAnim) }
             }
             line.startsWith("EMOJI_FX|") -> {
                 val parts = line.split("|", limit = 3)

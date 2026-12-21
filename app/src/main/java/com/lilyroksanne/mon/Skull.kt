@@ -110,6 +110,8 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var karaokePos = "BOTTOM"
     private var karaokeGlow = false
     private var karaokeExitFx = "NONE"
+    private var karaokePsychedelic = false
+    private var karaokeFreqAnim = false
     private val localLyricTicker = object : Runnable {
         override fun run() {
             if (lyricsEnabled && ::lyricBanner.isInitialized) {
@@ -807,15 +809,22 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         karaokePos = viewModel.state.get("karaoke_pos")?.trim().orEmpty().ifEmpty { "BOTTOM" }
         karaokeGlow = viewModel.state.get("karaoke_glow")?.let { it == "1" || it.equals("true", true) } ?: false
         karaokeExitFx = viewModel.state.get("karaoke_exit_fx")?.trim().orEmpty().ifEmpty { "NONE" }
+        karaokePsychedelic = viewModel.state.get("karaoke_psychedelic")?.let { it == "1" || it.equals("true", true) } ?: false
+        karaokeFreqAnim = viewModel.state.get("karaoke_freq_anim")?.let { it == "1" || it.equals("true", true) } ?: false
         lyricBanner = KaraokeSubtitleView(this).apply {
             visibility = View.GONE
             elevation = 64f * density
             setThemeDark(isHldDark)
-            setStyle(karaokeSizeSp, karaokeFont, karaokeColorHex, karaokePos, karaokeGlow, karaokeExitFx)
+            setStyle(karaokeSizeSp, karaokeFont, karaokeColorHex, karaokePos, karaokeGlow, karaokeExitFx, karaokePsychedelic, karaokeFreqAnim)
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
+        }
+        if (::musicPanel.isInitialized) {
+            musicPanel.setOnAudioBands { b, m, h ->
+                if (::lyricBanner.isInitialized) lyricBanner.setAudioBands(b, m, h)
+            }
         }
         rootLayout.addView(matrixView)
         rootLayout.addView(obdHudView)
@@ -2050,7 +2059,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                     }
                 }
             },
-            onKaraokeStyle = { sz, ft, clr, offMs, pos, glow, exitFx ->
+            onKaraokeStyle = { sz, ft, clr, offMs, pos, glow, exitFx, psy, freqAnim ->
                 karaokeSizeSp = sz.coerceIn(13f, 48f)
                 karaokeFont = ft
                 karaokeColorHex = clr
@@ -2058,6 +2067,8 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 karaokePos = pos
                 karaokeGlow = glow
                 karaokeExitFx = exitFx
+                karaokePsychedelic = psy
+                karaokeFreqAnim = freqAnim
                 viewModel.state.put("karaoke_size", karaokeSizeSp.toInt().toString())
                 viewModel.state.put("karaoke_font", karaokeFont)
                 viewModel.state.put("karaoke_color", karaokeColorHex)
@@ -2065,8 +2076,10 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 viewModel.state.put("karaoke_pos", karaokePos)
                 viewModel.state.put("karaoke_glow", if (karaokeGlow) "1" else "0")
                 viewModel.state.put("karaoke_exit_fx", karaokeExitFx)
+                viewModel.state.put("karaoke_psychedelic", if (karaokePsychedelic) "1" else "0")
+                viewModel.state.put("karaoke_freq_anim", if (karaokeFreqAnim) "1" else "0")
                 if (::lyricBanner.isInitialized) {
-                    lyricBanner.setStyle(karaokeSizeSp, karaokeFont, karaokeColorHex, karaokePos, karaokeGlow, karaokeExitFx)
+                    lyricBanner.setStyle(karaokeSizeSp, karaokeFont, karaokeColorHex, karaokePos, karaokeGlow, karaokeExitFx, karaokePsychedelic, karaokeFreqAnim)
                 }
             },
             onEmojiFx = { pat, em ->
@@ -2414,6 +2427,28 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 }
             })
         }
+        val btnPsy = Button(this).apply {
+            text = if (karaokePsychedelic) "🌈 Psicodélico: ON" else "🌈 Psicodélico: OFF"
+            setOnClickListener {
+                karaokePsychedelic = !karaokePsychedelic
+                text = if (karaokePsychedelic) "🌈 Psicodélico: ON" else "🌈 Psicodélico: OFF"
+                viewModel.state.put("karaoke_psychedelic", if (karaokePsychedelic) "1" else "0")
+                if (::lyricBanner.isInitialized) {
+                    lyricBanner.setStyle(karaokeSizeSp, karaokeFont, karaokeColorHex, karaokePos, karaokeGlow, karaokeExitFx, karaokePsychedelic, karaokeFreqAnim)
+                }
+            }
+        }
+        val btnFreq = Button(this).apply {
+            text = if (karaokeFreqAnim) "🎵 Audio Reactivo (estirar/pulso): ON" else "🎵 Audio Reactivo (estirar/pulso): OFF"
+            setOnClickListener {
+                karaokeFreqAnim = !karaokeFreqAnim
+                text = if (karaokeFreqAnim) "🎵 Audio Reactivo (estirar/pulso): ON" else "🎵 Audio Reactivo (estirar/pulso): OFF"
+                viewModel.state.put("karaoke_freq_anim", if (karaokeFreqAnim) "1" else "0")
+                if (::lyricBanner.isInitialized) {
+                    lyricBanner.setStyle(karaokeSizeSp, karaokeFont, karaokeColorHex, karaokePos, karaokeGlow, karaokeExitFx, karaokePsychedelic, karaokeFreqAnim)
+                }
+            }
+        }
         box.addView(szLbl)
         box.addView(seek)
         box.addView(offLbl)
@@ -2423,9 +2458,12 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         box.addView(btnPos)
         box.addView(btnGlow)
         box.addView(btnExitFx)
+        box.addView(btnPsy)
+        box.addView(btnFreq)
+        val scroll = android.widget.ScrollView(this).apply { addView(box) }
         android.app.AlertDialog.Builder(this)
             .setTitle("🎤 Opciones de Karaoke")
-            .setView(box)
+            .setView(scroll)
             .setPositiveButton("Listo", null)
             .show()
     }

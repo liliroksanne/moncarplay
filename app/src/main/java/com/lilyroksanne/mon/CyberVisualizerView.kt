@@ -37,6 +37,7 @@ internal class CyberVisualizerView(context: Context, private val limitedMemory: 
     private var attachedSessionId: Int = 0
     private var audioSessionId = 0
     private var hasRealFft = false
+    var onAudioBands: ((bass: Float, mid: Float, high: Float) -> Unit)? = null
     private var isPlaying = false
     private var isVisibleActive = false
     private var isLoopScheduled = false
@@ -172,6 +173,19 @@ internal class CyberVisualizerView(context: Context, private val limitedMemory: 
             targets[band] = ((peakMag * gain) / 72f).coerceIn(0f, 1f)
         }
         hasRealFft = true
+        onAudioBands?.let { cb ->
+            val third = (barCount / 3).coerceAtLeast(1)
+            var b = 0f; var m = 0f; var h = 0f
+            for (i in 0 until barCount) {
+                when {
+                    i < third -> b += targets[i]
+                    i < third * 2 -> m += targets[i]
+                    else -> h += targets[i]
+                }
+            }
+            val highCnt = (barCount - third * 2).coerceAtLeast(1)
+            post { cb((b / third).coerceIn(0f, 1f), (m / third).coerceIn(0f, 1f), (h / highCnt).coerceIn(0f, 1f)) }
+        }
     }
 
     fun setActive(active: Boolean) {
