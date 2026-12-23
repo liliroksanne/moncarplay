@@ -1,25 +1,24 @@
 package com.lilyroksanne.mon
 
+import android.app.ActivityManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.media.MediaMetadataRetriever
-import android.media.audiofx.Visualizer
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
-import android.net.Uri
+import android.net.NetworkRequest
+import android.net.wifi.WifiManager
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Base64
 import java.util.concurrent.Executors
-import kotlin.math.hypot
 import com.lilyroksanne.mon.util.MonLogger
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.BufferedWriter
-import java.io.ByteArrayOutputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.Inet4Address
@@ -42,8 +41,15 @@ internal class CarplayLinkClient(
     private val onRemoteSpeech: (active: Boolean, text: String?) -> Unit = { _, _ -> },
     private val onThemeSync: (isDark: Boolean) -> Unit = {},
     private val onRemoteArtwork: (Bitmap?) -> Unit = {},
+    /** Cuadros del video oficial de la rola, para el fondo. */
+    private val onRemoteFrames: (List<Bitmap>) -> Unit = {},
     private val onAvatarVisible: (Boolean) -> Unit = {},
-    private val onLocalAudioEnergy: (Float) -> Unit = {},
+    /** Graves, medios y agudos de 0 a 1, ya calculados por el celular. */
+    private val onBands: (Float, Float, Float) -> Unit = { _, _, _ -> },
+    private val onPalette: (MonPalette, Long) -> Unit = { _, _ -> },
+    /** LOW, MID o FULL: cuánto se permite dibujar. */
+    private val onLoad: (String) -> Unit = {},
+    private val onClock: (String?) -> Unit = {},
     private val onRemoteMischief: (effect: String, text: String?) -> Unit = { _, _ -> },
     private val onAllowedDances: (Set<String>) -> Unit = {},
     private val onObdAura: (rpm: Int, speedKmh: Int, coolantC: Int, batteryV: Float?, ecuOnline: Boolean) -> Unit = { _, _, _, _, _ -> },
@@ -68,11 +74,28 @@ internal class CarplayLinkClient(
     private val onMatrixBreach: (payload: String) -> Unit = {},
     private val onTurboVisual: (Boolean) -> Unit = {},
     private val onKaraokeSabotage: (String) -> Unit = {},
+    private val onDriveFetch: (title: String) -> Unit = {},
     private val soloStatusProvider: () -> String = { "0|0|ninguno" }
 ) {
     companion object {
         const val PORT = 8790
         private const val TAG = "CarplayLinkClient"
+        private const val HOTSPOT_PREFIX = "S25 Ultra"
+        private const val ABILITIES = "VOICE2,TIME,LOAD,BANDS,PALETTE"
+    }
+
+    private val wavPlayer = RemoteWavPlayer(context) { msg -> addLog(msg) }
+    private val wakeLock = Object()
+    private var wifiCallback: ConnectivityManager.NetworkCallback? = null
+    private var lastHotspotScanMs = 0L
+
+    fun getWavCacheCount(): Int = wavPlayer.cachedCount()
+    fun getVoicesSummary(): String = wavPlayer.voicesSummary()
+
+    @Suppress("DEPRECATION")
+    fun getCurrentWifiSsid(): String {
+        val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        return wm?.connectionInfo?.ssid?.trim('"')?.takeIf { it.isNotBlank() && it != "<unknown ssid>" } ?: "N/A"
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -86,17 +109,11 @@ internal class CarplayLinkClient(
     private val writeLock = Any()
     private val logs = ArrayDeque<String>(50)
     private val tsFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
-    private var lastSentCoverUri: Uri? = null
-    private var audioVisualizer: Visualizer? = null
-    private var visualizerSessionId = 0
-    private var lastFftSentMs = 0L
-    private var lastFftLogMs = 0L
-    private val smoothBands = FloatArray(16) { 0f }
-    @Volatile
-    private var fftStreamEnabled = true
     @Volatile
     private var logsEnabled = true
-    private val fftExecutor = Executors.newSingleThreadExecutor()
+    /** Un solo hilo: una portada nueva nunca le gana a los cuadros que llegaron después de ella. */
+    private val artExecutor = Executors.newSingleThreadExecutor { Thread(it, "DecodeArt").apply { isDaemon = true } }
+    private val pendingFrames = ArrayList<String>()
     private var hbCounter = 0
     private val posTicker = object : Runnable {
         override fun run() {
@@ -108,23 +125,51 @@ internal class CarplayLinkClient(
                     val pos = music.currentPositionMs
                     val dur = music.durationMs
                     thread(name = "SendPos") { sendLine("POS|$pos|$dur") }
-                    if (fftStreamEnabled && audioVisualizer == null) {
-                        syncAudioVisualizer()
-                    }
                 } else if (hbCounter % 2 == 0) {
                     thread(name = "SendHb") { sendLine("HB") }
                 }
+                if (hbCounter % 15 == 0) sendMemory()
                 hbCounter++
             }
             if (running) mainHandler.postDelayed(this, 1000L)
         }
     }
 
+    /** La memoria del estéreo, para que Alice decida cuánta escenografía mandar. */
+    fun sendMemory() {
+        if (!connected) return
+        val info = ActivityManager.MemoryInfo()
+        (context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).getMemoryInfo(info)
+        val heap = Runtime.getRuntime().run { totalMemory() - freeMemory() }
+        val mb = 1024 * 1024L
+        val line = "RAM|${info.availMem / mb}|${info.totalMem / mb}|${if (info.lowMemory) 1 else 0}|" +
+            "${(heap + android.os.Debug.getNativeHeapAllocatedSize()) / mb}"
+        thread(name = "SendRam") { sendLine(line) }
+    }
+
+    private fun playVoice(checksum: String, text: String?): Boolean = wavPlayer.playIfCached(
+        checksum = checksum,
+        onStart = {
+            music.setSpeechDucking(true)
+            onRemoteSpeech(true, text)
+        },
+        onDone = {
+            music.setSpeechDucking(false)
+            onRemoteSpeech(false, null)
+            sendVoiceDone(checksum)
+        }
+    )
+
+    /** También cuando no se pudo reproducir: si no, Alice se queda esperando a que termine. */
+    private fun sendVoiceDone(checksum: String) {
+        thread(name = "SendVoiceDone") { sendLine("WAV_DONE|$checksum") }
+    }
+
     private fun addLog(msg: String) {
         if (!logsEnabled) return
         val line = "[${tsFmt.format(Date())}] $msg"
         synchronized(logs) {
-            if (logs.size >= 150) logs.removeFirst()
+            if (logs.size >= 400) logs.removeFirst()
             logs.addLast(line)
         }
         MonLogger.d(TAG, msg)
@@ -198,75 +243,172 @@ internal class CarplayLinkClient(
         }.getOrNull()
     }
 
+    private fun buildCandidateHosts(): List<String> {
+        val list = LinkedHashSet<String>()
+        val manual = state.get("lily_host_ip")?.trim().orEmpty()
+        if (manual.isNotEmpty()) list.add(manual)
+        detectGatewayIp()?.let { list.add(it) }
+        list.add("192.168.43.1")
+        list.add("192.168.137.1")
+        list.add("192.168.49.1")
+        return list.toList()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun ensureHotspotConnected() {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastHotspotScanMs < 10_000L) return
+        lastHotspotScanMs = now
+
+        runCatching {
+            val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+            if (!wm.isWifiEnabled) {
+                addLog("Wi-Fi apagado -> intentando encender...")
+                runCatching { wm.isWifiEnabled = true }
+                return
+            }
+            val curSsid = wm.connectionInfo?.ssid?.trim('"').orEmpty()
+            if (curSsid.startsWith(HOTSPOT_PREFIX, ignoreCase = true)) {
+                return
+            }
+            runCatching { wm.startScan() }
+            val configured = runCatching { wm.configuredNetworks }.getOrNull().orEmpty()
+            val matchCfg = configured.firstOrNull { cfg ->
+                cfg.SSID?.trim('"')?.startsWith(HOTSPOT_PREFIX, ignoreCase = true) == true
+            }
+            if (matchCfg != null) {
+                addLog("Reconectando a hotspot guardado: ${matchCfg.SSID}...")
+                wm.enableNetwork(matchCfg.networkId, true)
+                wm.reconnect()
+                return
+            }
+            val scanned = runCatching { wm.scanResults }.getOrNull().orEmpty()
+                .firstOrNull { it.SSID?.startsWith(HOTSPOT_PREFIX, ignoreCase = true) == true }
+            if (scanned != null) {
+                addLog("Hotspot detectado en escaneo: ${scanned.SSID} (${scanned.level} dBm)")
+                wm.reconnect()
+            }
+        }
+    }
+
+    private fun registerWifiCallback() {
+        if (wifiCallback != null) return
+        runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val req = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .build()
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    addLog("Wi-Fi disponible -> despertando enlace con Alice")
+                    synchronized(wakeLock) { wakeLock.notifyAll() }
+                }
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    if (!connected) synchronized(wakeLock) { wakeLock.notifyAll() }
+                }
+            }
+            cm.registerNetworkCallback(req, cb)
+            wifiCallback = cb
+        }
+    }
+
+    private fun unregisterWifiCallback() {
+        val cb = wifiCallback ?: return
+        wifiCallback = null
+        runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            cm.unregisterNetworkCallback(cb)
+        }
+    }
+
     fun start() {
         if (running) return
         running = true
+        registerWifiCallback()
         mainHandler.postDelayed(posTicker, 1000L)
         worker = thread(name = "CarplayLinkClient") {
             while (running) {
-                val host = getTargetHost()
-                notifyStatus(false, "BUSCANDO LILYXM7 ($host:$PORT)...")
-                addLog("Intentando conectar a $host:$PORT...")
-                try {
-                    val s = Socket()
-                    s.connect(InetSocketAddress(host, PORT), 2500)
-                    s.soTimeout = 2500
-                    socket = s
-                    writer = BufferedWriter(OutputStreamWriter(s.getOutputStream(), Charsets.UTF_8))
-                    val reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.UTF_8))
+                ensureHotspotConnected()
+                val candidates = buildCandidateHosts()
+                var connectedAny = false
 
-                    val greeting = reader.readLine()?.trim()
-                    if (greeting != "WELCOME|LilyXM7") {
-                        addLog("Host $host no respondió saludo LilyXM7 ($greeting)")
-                        s.close()
-                        continue
-                    }
+                for (host in candidates) {
+                    if (!running) break
+                    notifyStatus(false, "BUSCANDO ALICE ($host:$PORT)...")
+                    addLog("Intentando conectar a $host:$PORT...")
+                    try {
+                        val s = Socket()
+                        s.connect(InetSocketAddress(host, PORT), 1200)
+                        s.soTimeout = 2500
+                        socket = s
+                        writer = BufferedWriter(OutputStreamWriter(s.getOutputStream(), Charsets.UTF_8))
+                        val reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.UTF_8))
 
-                    s.soTimeout = 0
-                    connected = true
-                    addLog("Saludo OK ($greeting) en $host:$PORT")
-                    notifyStatus(true, "LILYXM7 CONECTADO ($host:$PORT)")
-                    sendLine("HELLO|MonCarPlay")
-                    sendTracksSnapshot()
-                    sendStateSnapshot()
+                        val greeting = reader.readLine()?.trim()
+                        if (greeting != "WELCOME|LilyXM7") {
+                            addLog("Host $host no respondió saludo Alice ($greeting)")
+                            s.close()
+                            continue
+                        }
 
-                    while (running) {
-                        val line = reader.readLine() ?: break
-                        handleCommand(line.trim())
+                        connectedAny = true
+                        s.soTimeout = 0
+                        connected = true
+                        addLog("Saludo OK ($greeting) en $host:$PORT")
+                        notifyStatus(true, "ALICE CONECTADA ($host:$PORT)")
+                        sendLine("HELLO|MonCarPlay")
+                        sendLine("ABILITIES|$ABILITIES")
+                        sendLine("WAV_CACHE|${wavPlayer.cachedChecksumsCsv()}")
+                        sendTracksSnapshot()
+                        sendStateSnapshot()
+
+                        while (running) {
+                            val line = reader.readLine() ?: break
+                            handleCommand(line.trim())
+                        }
+                        addLog("Servidor cerró el socket.")
+                    } catch (e: Exception) {
+                        addLog("Error enlace $host:$PORT -> ${e.message}")
+                    } finally {
+                        connected = false
+                        wavPlayer.stop()
+                        mainHandler.post {
+                            music.setMicDucking(false)
+                            music.setSpeechDucking(false)
+                            onBands(0f, 0f, 0f)
+                        }
+                        runCatching { socket?.close() }
+                        socket = null
+                        writer = null
+                        notifyStatus(false, "SIN ENLACE ($host:$PORT)")
                     }
-                    addLog("Servidor cerró el socket.")
-                } catch (e: Exception) {
-                    addLog("Error enlace $host:$PORT -> ${e.message}")
-                } finally {
-                    connected = false
-                    mainHandler.post {
-                        music.setMicDucking(false)
-                        music.setSpeechDucking(false)
-                        releaseAudioVisualizer()
-                    }
-                    runCatching { socket?.close() }
-                    socket = null
-                    writer = null
-                    notifyStatus(false, "SIN ENLACE ($host:$PORT)")
+                    if (connectedAny) break
                 }
 
-                if (running) Thread.sleep(2800)
+                if (running) {
+                    synchronized(wakeLock) {
+                        runCatching { wakeLock.wait(2200L) }
+                    }
+                }
             }
         }
     }
 
     fun reconnect() {
         runCatching { socket?.close() }
+        synchronized(wakeLock) { wakeLock.notifyAll() }
     }
 
     fun stop() {
         if (!running) return
         running = false
+        unregisterWifiCallback()
+        wavPlayer.stop()
+        synchronized(wakeLock) { wakeLock.notifyAll() }
         mainHandler.removeCallbacks(posTicker)
         mainHandler.post {
             music.setMicDucking(false)
             music.setSpeechDucking(false)
-            releaseAudioVisualizer()
         }
         thread(name = "SendBye") {
             runCatching { sendLine("BYE") }
@@ -280,7 +422,23 @@ internal class CarplayLinkClient(
         thread(name = "SendLyricsHave") { sendLine("LYRICS_HAVE|${title.replace("|", " ")}") }
     }
 
-    fun sendTracksSnapshot() {
+    /** Avisa a Alice que la rola que pidió ya está en la biblioteca y en qué posición. */
+    fun sendDriveDone(position: Int, title: String, asked: String) = sendTracksSnapshot(
+        "DRIVE_DONE|" + JSONObject().put("pos", position).put("title", title).put("asked", asked)
+    )
+
+    fun sendDriveFail(asked: String, reason: String) {
+        if (!connected) return
+        thread(name = "SendDriveFail") {
+            sendLine("DRIVE_FAIL|" + JSONObject().put("asked", asked).put("reason", reason))
+        }
+    }
+
+    /** Rolas nuevas que bajó la sincronización automática. */
+    fun sendDriveSynced(titles: List<String>) = sendTracksSnapshot("DRIVE_SYNCED|${JSONArray(titles)}")
+
+    /** [after] se envía en seguida del catálogo, para que Alice ya conozca las rolas que menciona. */
+    fun sendTracksSnapshot(after: String? = null) {
         if (!connected) return
         mainHandler.post {
             val entries = music.entries(null)
@@ -295,6 +453,7 @@ internal class CarplayLinkClient(
             thread(name = "SendTracks") {
                 sendLine("SOLO_STATUS|${soloStatusProvider()}")
                 sendLine("TRACKS|$arr")
+                after?.let { sendLine(it) }
             }
         }
     }
@@ -307,44 +466,16 @@ internal class CarplayLinkClient(
             val vol = music.volume
             val pos = music.currentPositionMs
             val dur = music.durationMs
-            syncAudioVisualizer()
             thread(name = "SendState") {
                 sendLine("STATE|$playing|$vol|$pos|$dur|$title")
             }
         }
     }
 
-    private fun sendCoverIfNeeded() {
-        if (!connected) return
-        val uri = music.currentUri
-        if (uri == lastSentCoverUri) return
-        lastSentCoverUri = uri
-        thread(name = "SendCover") {
-            val b64 = if (uri != null) extractCoverBase64(uri) else ""
-            sendLine("COVER|$b64")
-        }
-    }
-
-    private fun extractCoverBase64(uri: Uri): String {
-        return runCatching {
-            val mmr = MediaMetadataRetriever()
-            mmr.setDataSource(context, uri)
-            val pic = mmr.embeddedPicture
-            mmr.release()
-            if (pic == null || pic.isEmpty()) return@runCatching ""
-            val raw = BitmapFactory.decodeByteArray(pic, 0, pic.size) ?: return@runCatching ""
-            val scaled = Bitmap.createScaledBitmap(raw, 140, 140, true)
-            if (scaled !== raw) raw.recycle()
-            val out = ByteArrayOutputStream()
-            scaled.compress(Bitmap.CompressFormat.JPEG, 65, out)
-            scaled.recycle()
-            Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-        }.getOrDefault("")
-    }
-
     private fun handleCommand(line: String) {
         if (line.isEmpty()) return
-        MonLogger.d(TAG, "CMD <- $line")
+        // Solo el principio: la voz y las imágenes vienen completas en el mismo renglón.
+        if (!line.startsWith("BANDS|")) MonLogger.d(TAG, "CMD <- ${line.take(100)}")
         when {
             line == "PLAY" -> mainHandler.post {
                 music.play()
@@ -395,10 +526,10 @@ internal class CarplayLinkClient(
                 }
             }
             line == "DUCK:1" -> mainHandler.post {
-                music.setMicDucking(true)
+                music.setSpeechDucking(true)
             }
             line == "DUCK:0" -> mainHandler.post {
-                music.setMicDucking(false)
+                music.setSpeechDucking(false)
             }
             line == "SPEAK_ON" -> {
                 addLog("SPEAK_ON <-")
@@ -415,15 +546,91 @@ internal class CarplayLinkClient(
                 addLog("SPEAK_END <-")
                 mainHandler.post { onRemoteSpeech(false, null) }
             }
-            line == "FFT_STREAM:1" -> {
-                fftStreamEnabled = true
-                addLog("FFT_STREAM:1 <- stream ON")
-                mainHandler.post { syncAudioVisualizer() }
+            line == "WAV_STOP" -> {
+                addLog("WAV_STOP <- silenciando voz")
+                wavPlayer.stop()
             }
-            line == "FFT_STREAM:0" -> {
-                fftStreamEnabled = false
-                addLog("FFT_STREAM:0 <- stream OFF (caché)")
-                mainHandler.post { releaseAudioVisualizer() }
+            line.startsWith("VOICE_VOL:") -> {
+                val vol = line.substringAfter("VOICE_VOL:").trim().toIntOrNull()
+                if (vol != null) {
+                    wavPlayer.setVoiceVolume(vol)
+                    addLog("VOICE_VOL <- $vol%")
+                }
+            }
+            line.startsWith("WAV_PLAY|") -> {
+                val parts = line.split("|", limit = 3)
+                val checksum = parts.getOrNull(1)?.trim().orEmpty()
+                val shortText = parts.getOrNull(2)?.trim()?.takeIf { it.isNotEmpty() }
+                if (checksum.isNotEmpty()) {
+                    val played = playVoice(checksum, shortText)
+                    if (played) {
+                        addLog("WAV_PLAY cache hit ($checksum)")
+                    } else {
+                        addLog("WAV_MISS ($checksum) -> pidiendo WAV")
+                        thread(name = "SendWavMiss") { sendLine("WAV_MISS|$checksum") }
+                    }
+                }
+            }
+            line.startsWith("VOICE|") -> {
+                val p = line.split("|", limit = 6)
+                if (p.size == 6) {
+                    val checksum = p[1].trim()
+                    thread(name = "SaveAndPlayVoice") {
+                        val saved = wavPlayer.saveVoice(checksum, p[2], p[3], p[4])
+                        if (saved) sendLine("WAV_ACK|$checksum")
+                        addLog("Voz ${p[2]} (${p[4].length * 3 / 4096} KB ${p[3]}): ${if (saved) "guardada" else "no se pudo guardar"}")
+                        if (!saved || !playVoice(checksum, p[5].trim().ifEmpty { null })) sendVoiceDone(checksum)
+                    }
+                }
+            }
+            line.startsWith("VOICE_NOW|") -> {
+                val names = line.substringAfter("|").split(",").filter { it.isNotBlank() }
+                thread(name = "VoiceNow") { wavPlayer.setCurrentVoices(names) }
+                addLog("Voz de Alice: ${names.joinToString()}")
+            }
+            line.startsWith("TIME|") -> {
+                val p = line.split("|")
+                val ms = p.getOrNull(1)?.toLongOrNull()
+                val zone = p.getOrNull(2).orEmpty()
+                if (ms != null) thread(name = "ClockSync") {
+                    val why = ClockSync.sync(context, state, ms, zone)
+                    addLog(if (why == null) "Reloj del estéreo igual al del celular" else "Reloj: $why; Mon usa la hora del celular")
+                    sendLine("CLOCK|${why.orEmpty()}")
+                    mainHandler.post { onClock(why) }
+                }
+            }
+            line.startsWith("LOAD|") -> {
+                val level = line.substringAfter("|").trim()
+                addLog("Rendimiento: $level")
+                mainHandler.post { onLoad(level) }
+            }
+            line.startsWith("BANDS|") -> {
+                val b = line.substringAfter("|").split(",").mapNotNull { it.toIntOrNull() }
+                if (b.size == 3) mainHandler.post { onBands(b[0] / 100f, b[1] / 100f, b[2] / 100f) }
+            }
+            line.startsWith("PALETTE|") -> {
+                val p = line.split("|", limit = 3)
+                val palette = MonPalette.decode(p.getOrNull(2))
+                if (palette != null) mainHandler.post { onPalette(palette, p[1].toLongOrNull() ?: 0L) }
+            }
+            line.startsWith("WAV_DATA|") -> {
+                val parts = line.split("|", limit = 4)
+                val checksum = parts.getOrNull(1)?.trim().orEmpty()
+                val b64 = parts.getOrNull(2)?.trim().orEmpty()
+                val shortText = parts.getOrNull(3)?.trim()?.takeIf { it.isNotEmpty() }
+                addLog("WAV_DATA rx <- $checksum (${b64.length / 1024} KB b64)")
+                if (checksum.isNotEmpty() && b64.isNotEmpty()) {
+                    thread(name = "SaveAndPlayWav") {
+                        val saved = wavPlayer.saveGzipBase64Wav(checksum, b64)
+                        if (saved != null) {
+                            sendLine("WAV_ACK|$checksum")
+                            addLog("WAV guardado y reproduciendo ($checksum)")
+                            playVoice(checksum, shortText)
+                        } else {
+                            addLog("Error guardando WAV $checksum")
+                        }
+                    }
+                }
             }
             line == "THEME:DARK" -> mainHandler.post {
                 onThemeSync(true)
@@ -442,7 +649,8 @@ internal class CarplayLinkClient(
             line.startsWith("ART_BG|") -> {
                 val b64 = line.substringAfter("ART_BG|")
                 addLog("ART_BG <- ${b64.length / 1024} KB")
-                thread(name = "DecodeArtBg") {
+                pendingFrames.clear()
+                artExecutor.execute {
                     val bmp = if (b64.isNotBlank()) {
                         runCatching {
                             val bytes = Base64.decode(b64, Base64.DEFAULT)
@@ -453,9 +661,35 @@ internal class CarplayLinkClient(
                     mainHandler.post { onRemoteArtwork(bmp) }
                 }
             }
+            line.startsWith("ART_FRAME|") -> {
+                val parts = line.split("|", limit = 4)
+                val index = parts.getOrNull(1)?.toIntOrNull()
+                val total = parts.getOrNull(2)?.toIntOrNull()?.takeIf { it in 1..60 }
+                if (index == 0) pendingFrames.clear()
+                if (parts.size < 4 || total == null || index != pendingFrames.size) return // Falta uno: se queda la portada.
+                pendingFrames.add(parts[3])
+                if (pendingFrames.size < total) return
+                val frames = pendingFrames.toList()
+                pendingFrames.clear()
+                artExecutor.execute {
+                    val bitmaps = frames.mapNotNull {
+                        runCatching {
+                            val bytes = Base64.decode(it, Base64.DEFAULT)
+                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        }.getOrNull()
+                    }
+                    addLog("ART_FRAME: ${bitmaps.size} cuadros del video")
+                    if (bitmaps.isNotEmpty()) mainHandler.post { onRemoteFrames(bitmaps) }
+                }
+            }
             line == "GET_TRACKS" -> {
                 sendTracksSnapshot()
                 sendStateSnapshot()
+            }
+            line.startsWith("DRIVE_FETCH|") -> {
+                val title = line.substringAfter("|").trim()
+                addLog("DRIVE_FETCH <- $title")
+                if (title.isNotEmpty()) mainHandler.post { onDriveFetch(title) }
             }
             line == "PING" -> {
                 thread(name = "SendPong") { sendLine("PONG") }
@@ -614,91 +848,7 @@ internal class CarplayLinkClient(
         }
     }
 
-    private fun syncAudioVisualizer() {
-        if (!connected || !music.isActive || !fftStreamEnabled) {
-            releaseAudioVisualizer()
-            return
-        }
-        val sessionId = music.audioSessionId
-        if (audioVisualizer != null && (sessionId <= 0 || visualizerSessionId == sessionId)) return
-        if (audioVisualizer != null) releaseAudioVisualizer()
-        val trySessions = if (sessionId > 0) listOf(sessionId, 0) else listOf(0)
-        var lastErr: Throwable? = null
-        for (sid in trySessions) {
-            val ok = runCatching {
-                val minSize = Visualizer.getCaptureSizeRange()[0].coerceAtLeast(128)
-                val vis = Visualizer(sid).apply {
-                    captureSize = minSize
-                    val rate = (Visualizer.getMaxCaptureRate() / 2).coerceIn(4000, 12000)
-                    setDataCaptureListener(object : Visualizer.OnDataCaptureListener {
-                        override fun onWaveFormDataCapture(v: Visualizer?, waveform: ByteArray?, samplingRate: Int) {}
-                        override fun onFftDataCapture(v: Visualizer?, fft: ByteArray?, samplingRate: Int) {
-                            if (!connected || !fftStreamEnabled || !music.isActive || fft == null || fft.size < 34) return
-                            val now = SystemClock.elapsedRealtime()
-                            if (now - lastFftSentMs < 115L) return
-                            lastFftSentMs = now
-                            val posMs = music.currentPositionMs.coerceAtLeast(0)
-                            val sb = StringBuilder("FFT|$posMs|")
-                            val bands = 16
-                            val usableBins = ((fft.size / 2) - 1).coerceAtLeast(bands)
-                            val binsPerBand = (usableBins / bands).coerceAtLeast(1)
-                            var maxOut = 0
-                            var sumOut = 0
-                            for (b in 0 until bands) {
-                                var sumMag = 0.0
-                                val startBin = 1 + b * binsPerBand
-                                for (k in 0 until binsPerBand) {
-                                    val idx = (startBin + k) * 2
-                                    if (idx + 1 < fft.size) {
-                                        val re = fft[idx].toDouble()
-                                        val im = fft[idx + 1].toDouble()
-                                        sumMag += hypot(re, im)
-                                    }
-                                }
-                                val avgMag = sumMag / binsPerBand
-                                val rawScaled = (kotlin.math.sqrt(avgMag) * 7.0).toFloat()
-                                val floored = if (rawScaled < 4f) 0f else rawScaled
-                                smoothBands[b] = smoothBands[b] * 0.55f + floored * 0.45f
-                                val scaled = smoothBands[b].toInt().coerceIn(0, 99)
-                                if (scaled > maxOut) maxOut = scaled
-                                sumOut += scaled
-                                if (b > 0) sb.append(',')
-                                sb.append(scaled)
-                            }
-                            val energy = (sumOut.toFloat() / (bands * 99f)).coerceIn(0f, 1f)
-                            mainHandler.post { onLocalAudioEnergy(energy) }
-                            if (now - lastFftLogMs > 2500L) {
-                                lastFftLogMs = now
-                                addLog("FFT tx pos=${posMs}ms max=$maxOut sid=$sid")
-                            }
-                            val line = sb.toString()
-                            fftExecutor.execute { sendLine(line) }
-                        }
-                    }, rate, false, true)
-                    enabled = true
-                }
-                audioVisualizer = vis
-                visualizerSessionId = sid
-                addLog("FFT Visualizer activo (session=$sid)")
-            }.onFailure { lastErr = it }.isSuccess
-            if (ok) return
-        }
-        addLog("FFT Visualizer error: ${lastErr?.message}")
-        releaseAudioVisualizer()
-    }
-
-    private fun releaseAudioVisualizer() {
-        runCatching {
-            audioVisualizer?.enabled = false
-            audioVisualizer?.release()
-        }
-        audioVisualizer = null
-        visualizerSessionId = 0
-        for (i in smoothBands.indices) smoothBands[i] = 0f
-    }
-
     private fun sendAck(action: String) {
-        syncAudioVisualizer()
         val title = (music.currentTitle ?: "Sin pista").replace("|", " ")
         val playing = if (music.isActive) "1" else "0"
         val vol = music.volume

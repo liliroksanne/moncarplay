@@ -178,6 +178,9 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var asciiColorIdx = 0
     private var asciiZoomIdx = 0
     private var isHldDark = false
+    private var palette = MonPalette.LIGHT
+    private var paletteFade: android.animation.ValueAnimator? = null
+    private var isLight = false
 
     private val timestampFormat = SimpleDateFormat("yyMMdd-HHmmss", Locale.US)
 
@@ -378,6 +381,8 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         kotlinx.coroutines.runBlocking { viewModel.state.load() }
         isHldDark = viewModel.state.get("hld_dark")?.toBooleanStrictOrNull() ?: false
+        palette = MonPalette.decode(viewModel.state.get("palette")) ?: MonPalette.of(isHldDark)
+        ClockSync.load(this, viewModel.state)
         asciiDensity = viewModel.state.get("ascii_density")?.toIntOrNull()?.coerceIn(1, 10) ?: 10
         asciiColorIdx = viewModel.state.get("ascii_color_idx")?.toIntOrNull()?.coerceIn(0, 4) ?: 0
         asciiZoomIdx = viewModel.state.get("ascii_zoom_idx")?.toIntOrNull()?.coerceIn(0, 4) ?: 0
@@ -385,11 +390,11 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         MonLogger.ENABLED = savedLogsEnabled
 
         screenContainer = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor(if (isHldDark) "#0D0A1A" else "#F2EFFA"))
+            setBackgroundColor(palette.bg)
         }
         val savedCharset = viewModel.state.get("ascii_charset")?.trim().orEmpty()
         asciiBackdrop = AsciiRainBackdropView(this).apply {
-            setThemeDark(isHldDark)
+            setPalette(palette)
             if (savedCharset.isNotEmpty()) setAsciiSymbolPreset(savedCharset)
         }
         screenContainer.addView(
@@ -618,7 +623,6 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             visibility = View.GONE
             isChecked = false
         }
-        isHldDark = viewModel.state.bool("hld_dark", false)
         val footerCyan = Color.rgb(0, 151, 167)
         val footerPurple = Color.rgb(181, 55, 242)
         val footerPink = Color.rgb(224, 30, 99)
@@ -635,9 +639,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             showAvatarControlsDialog()
         }
         btnHldTheme = monButton(this, if (isHldDark) "☀ LIGHT" else "☾ DARK", "Cambiar tema Light/Dark", footerCyan) {
-            isHldDark = !isHldDark
-            viewModel.state.put("hld_dark", isHldDark.toString())
-            applyHldTheme(rootLayout)
+            showPalette(MonPalette.of(!isHldDark), 0L)
         }
         val btnIp = monButton(this, "⚙ IP", "Configurar IP de LilyXM7", footerPink) {
             showHostIpDialog()
@@ -698,6 +700,8 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             )
         }
         applyHldTheme(rootLayout)
+        applyLoad(viewModel.state.get("load_level") ?: if (limitedMemory) "MID" else "FULL")
+        musicPanel.setClockNote(viewModel.state.get("clock_note")?.ifEmpty { null })
         startCarplayLink(music)
 
         // Larger, high-contrast cyberpunk terminal card for the user's messages so they're clearly legible!
@@ -836,11 +840,6 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         }
-        if (::musicPanel.isInitialized) {
-            musicPanel.setOnAudioBands { b, m, h ->
-                if (::lyricBanner.isInitialized) lyricBanner.setAudioBands(b, m, h)
-            }
-        }
         specialFxView = CarplaySpecialFxView(this).apply {
             visibility = View.GONE
             elevation = 70f * density
@@ -854,6 +853,10 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         rootLayout.addView(dialogueBox)
         rootLayout.addView(fallingDialogueView)
         rootLayout.addView(bottomWrapper)
+        // El cuerpo completo se acomoda arriba de los controles, no detrás.
+        bottomWrapper.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+            matrixView.bottomInset = if (v.visibility == View.VISIBLE) v.height else 0
+        }
         rootLayout.addView(lyricBanner)
         rootLayout.addView(specialFxView)
 
@@ -1244,6 +1247,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                     DriveSyncStatus.Phase.COMPLETE -> {
                         if (state.runId > 0L && state.runId != announcedFinishRunId) {
                             announcedFinishRunId = state.runId
+                            if (state.downloaded.isNotEmpty()) carplayLink?.sendDriveSynced(state.downloaded)
                             val msg = if (state.downloaded.isNotEmpty()) {
                                 val count = state.downloaded.size
                                 val sample = state.downloaded.take(2).joinToString(", ")
@@ -1257,6 +1261,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                     DriveSyncStatus.Phase.ERROR -> {
                         if (state.runId > 0L && state.runId != announcedFinishRunId) {
                             announcedFinishRunId = state.runId
+                            if (state.downloaded.isNotEmpty()) carplayLink?.sendDriveSynced(state.downloaded)
                             val msg = if (state.downloaded.isNotEmpty()) {
                                 "Descargué ${state.downloaded.size} rolas, Lily, pero hubo errores en Drive. Revisa la barra de abajo."
                             } else {
@@ -1991,14 +1996,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                     dialogueBox.startDialogue(listOf(spokenText))
                 }
             },
-            onThemeSync = { dark ->
-                isHldDark = dark
-                viewModel.state.put("hld_dark", dark.toString())
-                if (::dashboard.isInitialized) {
-                    val rf = dashboard.getChildAt(if (isWideLayout) 1 else 0) as? FrameLayout
-                    if (rf != null) applyHldTheme(rf)
-                }
-            },
+            onThemeSync = { dark -> showPalette(MonPalette.of(dark), 0L) },
             onRemoteArtwork = { bmp ->
                 if (::musicPanel.isInitialized) {
                     musicPanel.setArtwork(bmp)
@@ -2006,6 +2004,9 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 if (::asciiBackdrop.isInitialized) {
                     asciiBackdrop.setAlbumCover(bmp)
                 }
+            },
+            onRemoteFrames = { frames ->
+                if (::asciiBackdrop.isInitialized) asciiBackdrop.setAlbumGallery(frames)
             },
             onAvatarVisible = { visible ->
                 isAvatarHiddenOnCarplay = !visible
@@ -2049,10 +2050,18 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                     }
                 }
             },
-            onLocalAudioEnergy = { energy ->
-                if (::matrixView.isInitialized) {
-                    matrixView.updateAudioEnergy(energy)
-                }
+            onBands = { b, m, h ->
+                if (::matrixView.isInitialized) matrixView.updateAudioEnergy((b + m + h) / 3f)
+                if (::lyricBanner.isInitialized) lyricBanner.setAudioBands(b, m, h)
+            },
+            onPalette = { p, ms -> showPalette(p, ms) },
+            onLoad = { level ->
+                viewModel.state.put("load_level", level)
+                applyLoad(level)
+            },
+            onClock = { why ->
+                viewModel.state.put("clock_note", why.orEmpty())
+                if (::musicPanel.isInitialized) musicPanel.setClockNote(why)
             },
             onAllowedDances = { allowed ->
                 if (::matrixView.isInitialized) {
@@ -2222,6 +2231,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             onUiColorShift = { hex, durMs ->
                 applyTemporaryHldColorShift(hex, durMs)
             },
+            onDriveFetch = { title -> fetchForAlice(title) },
             soloStatusProvider = {
                 val now = System.currentTimeMillis()
                 val sec = if (aloneSinceMs > 0L) ((now - aloneSinceMs) / 1000L).coerceAtLeast(0L) else 0L
@@ -2259,8 +2269,8 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         val accent = runCatching {
             Color.parseColor(if (hex.startsWith("#")) hex else "#$hex")
         }.getOrNull() ?: return
-        val baseBg = Color.parseColor(if (isHldDark) "#0D0A1A" else "#F2EFFA")
-        val cardBase = Color.parseColor(if (isHldDark) "#141028" else "#FFFFFF")
+        val baseBg = palette.bg
+        val cardBase = palette.card
         val blendedBg = Color.rgb(
             ((Color.red(baseBg) * 4 + Color.red(accent)) / 5),
             ((Color.green(baseBg) * 4 + Color.green(accent)) / 5),
@@ -2304,14 +2314,9 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun applyHldTheme(rootLayout: FrameLayout) {
-        val bg = Color.parseColor(if (isHldDark) "#0D0A1A" else "#F2EFFA")
-        val card = Color.parseColor(if (isHldDark) "#141028" else "#FFFFFF")
-        val border = Color.parseColor(if (isHldDark) "#2C244F" else "#CFC6E6")
-        val text = Color.parseColor(if (isDarkText()) "#F0EDFF" else "#19142C")
-        if (::screenContainer.isInitialized) screenContainer.setBackgroundColor(bg)
+        paintPalette(palette)
         if (::obdHudView.isInitialized) obdHudView.setThemeDark(isHldDark)
         if (::lyricBanner.isInitialized) lyricBanner.setThemeDark(isHldDark)
-        if (::asciiBackdrop.isInitialized) asciiBackdrop.setThemeDark(isHldDark)
         if (::fallingDialogueView.isInitialized) fallingDialogueView.setDarkMode(isHldDark)
         if (::dashboard.isInitialized) dashboard.setBackgroundColor(Color.TRANSPARENT)
         rootLayout.setBackgroundColor(Color.TRANSPARENT)
@@ -2323,30 +2328,87 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             val zoomVals = floatArrayOf(0f, 1.0f, 1.45f, 1.85f, 2.25f)
             matrixView.setZoomLevel(zoomVals[asciiZoomIdx])
         }
-        if (::musicPanel.isInitialized) musicPanel.setHldTheme(isHldDark)
         if (::btnHldTheme.isInitialized) {
             btnHldTheme.text = if (isHldDark) "☀ LIGHT" else "☾ DARK"
         }
-        val d = resources.displayMetrics.density
+    }
+
+    /** Solo colores: es lo que se repite en cada paso cuando una paleta se va volviendo otra. */
+    private fun paintPalette(p: MonPalette) {
+        if (::screenContainer.isInitialized) screenContainer.setBackgroundColor(p.bg)
+        if (::asciiBackdrop.isInitialized) asciiBackdrop.setPalette(p)
+        if (::matrixView.isInitialized) {
+            matrixView.baseColor = p.avatar
+            applyAvatarPalette()
+        }
+        if (::musicPanel.isInitialized) musicPanel.setPalette(p)
+        val stroke = resources.displayMetrics.density.toInt().coerceAtLeast(1)
+        fun box() = GradientDrawable().apply {
+            setColor(p.card)
+            setStroke(stroke, p.border)
+        }
         for (b in topBarButtons) {
-            b.background = GradientDrawable().apply {
-                setColor(card)
-                setStroke(d.toInt().coerceAtLeast(1), border)
-                cornerRadius = 0f
-            }
-            b.setTextColor(text)
+            b.background = box()
+            b.setTextColor(p.text)
         }
         if (::linkStatusPill.isInitialized) {
-            linkStatusPill.background = GradientDrawable().apply {
-                setColor(card)
-                setStroke(d.toInt().coerceAtLeast(1), border)
-                cornerRadius = 0f
-            }
-            linkStatusPill.setTextColor(text)
+            linkStatusPill.background = box()
+            linkStatusPill.setTextColor(p.text)
         }
     }
 
-    private fun isDarkText(): Boolean = isHldDark
+    /** Pasa a [next] poco a poco en [ms]; con el estéreo en modo ligero cambia de una vez. */
+    private fun showPalette(next: MonPalette, ms: Long) {
+        paletteFade?.cancel()
+        paletteFade = null
+        val from = palette
+        palette = next
+        isHldDark = next.dark
+        viewModel.state.put("hld_dark", isHldDark.toString())
+        viewModel.state.put("palette", next.encode())
+        fun settle() {
+            if (!::dashboard.isInitialized) return
+            (dashboard.getChildAt(if (isWideLayout) 1 else 0) as? FrameLayout)?.let { applyHldTheme(it) }
+        }
+        if (ms < 200L || isLight || from == next) {
+            settle()
+            return
+        }
+        var shown = -1
+        paletteFade = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = ms.coerceAtMost(6_000L)
+            addUpdateListener {
+                val step = (it.animatedFraction * 14).toInt()
+                if (step == shown) return@addUpdateListener
+                shown = step
+                if (step < 14) paintPalette(MonPalette.mix(from, next, step / 14f)) else settle()
+            }
+            start()
+        }
+    }
+
+    /** Cuánto dibuja el estéreo. Lo decide Alice con la memoria libre que Mon le va avisando. */
+    private fun applyLoad(level: String) {
+        isLight = level == "LOW"
+        if (::matrixView.isInitialized) {
+            matrixView.light = isLight
+            matrixView.frameIntervalMillis = when (level) {
+                "LOW" -> 110L
+                "MID" -> 85L
+                else -> if (limitedMemory) 75L else 55L
+            }
+        }
+        if (::asciiBackdrop.isInitialized) asciiBackdrop.frameMs = when (level) {
+            "LOW" -> 160L
+            "MID" -> 100L
+            else -> 66L
+        }
+        if (::emojiOverlay.isInitialized) emojiOverlay.share = when (level) {
+            "LOW" -> 0.35f
+            "MID" -> 0.7f
+            else -> 1f
+        }
+    }
 
     private fun applyAvatarPalette() {
         if (!::matrixView.isInitialized) return
@@ -2957,79 +3019,162 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun showLinkLogsDialog() {
         val link = carplayLink
-        val logs = link?.getLogsText() ?: "Sin enlace iniciado."
         val d = resources.displayMetrics.density
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding((14 * d).toInt(), (10 * d).toInt(), (14 * d).toInt(), (8 * d).toInt())
+            setBackgroundColor(Color.parseColor("#0B111A"))
+            setPadding((12 * d).toInt(), (10 * d).toInt(), (12 * d).toInt(), (10 * d).toInt())
         }
-        val tv = TextView(this).apply {
-            text = logs
+
+        val statusTv = TextView(this).apply {
             textSize = 11f
             typeface = android.graphics.Typeface.MONOSPACE
+            setTextColor(Color.parseColor("#00E5FF"))
+            setPadding((8 * d).toInt(), (6 * d).toInt(), (8 * d).toInt(), (6 * d).toInt())
+            setBackgroundColor(Color.parseColor("#111C2A"))
+        }
+
+        val tv = TextView(this).apply {
+            textSize = 10.5f
+            typeface = android.graphics.Typeface.MONOSPACE
+            setTextColor(Color.parseColor("#D8F3DC"))
             setTextIsSelectable(true)
+            setPadding((8 * d).toInt(), (6 * d).toInt(), (8 * d).toInt(), (6 * d).toInt())
         }
         val scroll = android.widget.ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#070B12"))
             addView(tv)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                (220 * d).toInt()
-            )
-        }
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, (8 * d).toInt(), 0, 0)
-        }
-        val btnCopy = Button(this).apply {
-            text = "📋 COPIAR"
-            setOnClickListener {
-                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                cm.setPrimaryClip(android.content.ClipData.newPlainText("CarPlay Logs", link?.getLogsText() ?: logs))
-                android.widget.Toast.makeText(this@Skull, "Logs copiados", android.widget.Toast.LENGTH_SHORT).show()
+                (260 * d).toInt()
+            ).apply {
+                topMargin = (6 * d).toInt()
+                bottomMargin = (8 * d).toInt()
             }
         }
-        val btnSave = Button(this).apply {
-            text = "💾 GUARDAR"
-            setOnClickListener {
-                val f = link?.exportLogsFile(this@Skull)
-                if (f != null) {
-                    android.widget.Toast.makeText(this@Skull, "Guardado: ${f.absolutePath}", android.widget.Toast.LENGTH_LONG).show()
+
+        fun refreshLogs(scrollToBottom: Boolean = true) {
+            val connected = link?.isLinkConnected() == true
+            val ssid = link?.getCurrentWifiSsid() ?: "N/A"
+            val host = link?.getTargetHost() ?: "N/A"
+            val wavCount = link?.getWavCacheCount() ?: 0
+            statusTv.text = "● ${if (connected) "ENLAZADO" else "BUSCANDO"} | WiFi: $ssid | Host: $host | Frases: $wavCount\nVoces guardadas: ${link?.getVoicesSummary() ?: "N/A"}"
+            statusTv.setTextColor(Color.parseColor(if (connected) "#00FF9D" else "#F9C80E"))
+            tv.text = link?.getLogsText() ?: "Sin enlace iniciado."
+            if (scrollToBottom) {
+                scroll.post { scroll.fullScroll(android.view.View.FOCUS_DOWN) }
+            }
+        }
+        refreshLogs(true)
+
+        fun makeFlatLogBtn(label: String, strokeHex: String, onClick: (Button) -> Unit): Button {
+            return Button(this).apply {
+                text = label
+                isAllCaps = false
+                textSize = 11f
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                typeface = android.graphics.Typeface.MONOSPACE
+                setTextColor(Color.WHITE)
+                minHeight = 0; minimumHeight = 0
+                minWidth = 0; minimumWidth = 0
+                setPadding((8 * d).toInt(), (6 * d).toInt(), (8 * d).toInt(), (6 * d).toInt())
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                    cornerRadius = 0f
+                    setColor(Color.parseColor("#132030"))
+                    setStroke((1 * d).toInt(), Color.parseColor(strokeHex))
+                }
+                setOnClickListener { onClick(this) }
+            }
+        }
+
+        val row1 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, (6 * d).toInt())
+        }
+        val row2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+
+        val btnCopy = makeFlatLogBtn("📋 Copiar", "#00E5FF") {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("CarPlay Logs", link?.getLogsText() ?: ""))
+            android.widget.Toast.makeText(this@Skull, "Logs copiados", android.widget.Toast.LENGTH_SHORT).show()
+        }
+        val btnExport = makeFlatLogBtn("📤 Exportar", "#00FF9D") {
+            val f = link?.exportLogsFile(this@Skull)
+            val txt = link?.getLogsText() ?: "Sin logs."
+            if (f != null) {
+                android.widget.Toast.makeText(this@Skull, "Exportado: ${f.name}", android.widget.Toast.LENGTH_SHORT).show()
+            }
+            val shareIntent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(android.content.Intent.EXTRA_SUBJECT, "Logs MonCarPlay ↔ Alice")
+                putExtra(android.content.Intent.EXTRA_TEXT, txt)
+            }
+            runCatching {
+                startActivity(android.content.Intent.createChooser(shareIntent, "Exportar logs de MonCarPlay"))
+            }
+        }
+        val btnReconnect = makeFlatLogBtn("🔄 Reconectar", "#F9C80E") {
+            link?.reconnect()
+            refreshLogs(true)
+        }
+        val enabledInit = link?.isLogsEnabled() ?: MonLogger.ENABLED
+        val btnToggle = makeFlatLogBtn(if (enabledInit) "🔕 Desactivar todos" else "🔔 Activar todos", "#B537F2") { b ->
+            val next = !(link?.isLogsEnabled() ?: MonLogger.ENABLED)
+            link?.setLogsEnabled(next)
+            MonLogger.ENABLED = next
+            viewModel.state.put("logs_enabled", next.toString())
+            b.text = if (next) "🔕 Desactivar todos" else "🔔 Activar todos"
+            android.widget.Toast.makeText(
+                this@Skull,
+                if (next) "Logs activados" else "Todos los logs desactivados",
+                android.widget.Toast.LENGTH_SHORT
+            ).show()
+            refreshLogs(true)
+        }
+        val btnClear = makeFlatLogBtn("🗑 Limpiar", "#FF2A6D") {
+            link?.clearLogs()
+            MonLogger.clearAllDiskLogs(this@Skull)
+            refreshLogs(false)
+            android.widget.Toast.makeText(this@Skull, "Logs limpiados", android.widget.Toast.LENGTH_SHORT).show()
+        }
+
+        listOf(btnCopy, btnExport, btnReconnect).forEachIndexed { idx, b ->
+            row1.addView(b, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                if (idx < 2) marginEnd = (6 * d).toInt()
+            })
+        }
+        listOf(btnToggle, btnClear).forEachIndexed { idx, b ->
+            row2.addView(b, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                if (idx < 1) marginEnd = (6 * d).toInt()
+            })
+        }
+
+        box.addView(statusTv)
+        box.addView(scroll)
+        box.addView(row1)
+        box.addView(row2)
+
+        val liveHandler = android.os.Handler(android.os.Looper.getMainLooper())
+        val dlg = android.app.AlertDialog.Builder(this)
+            .setTitle("📡 Consola CarPlay ↔ Alice")
+            .setView(box)
+            .setNegativeButton("Cerrar", null)
+            .create()
+        val liveTicker = object : Runnable {
+            override fun run() {
+                if (dlg.isShowing) {
+                    refreshLogs(scrollToBottom = true)
+                    liveHandler.postDelayed(this, 1000L)
                 }
             }
         }
-        lateinit var btnToggle: Button
-        btnToggle = Button(this).apply {
-            val enabled = link?.isLogsEnabled() ?: MonLogger.ENABLED
-            text = if (enabled) "🔕 LOGS: ON" else "🔔 LOGS: OFF"
-            setOnClickListener {
-                val next = !(link?.isLogsEnabled() ?: MonLogger.ENABLED)
-                link?.setLogsEnabled(next)
-                MonLogger.ENABLED = next
-                viewModel.state.put("logs_enabled", next.toString())
-                btnToggle.text = if (next) "🔕 LOGS: ON" else "🔔 LOGS: OFF"
-                tv.text = link?.getLogsText() ?: logs
-            }
-        }
-        val btnClear = Button(this).apply {
-            text = "🗑"
-            setOnClickListener {
-                link?.clearLogs()
-                tv.text = link?.getLogsText() ?: "Sin logs."
-            }
-        }
-        row.addView(btnCopy, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        row.addView(btnSave, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        row.addView(btnToggle, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.1f))
-        row.addView(btnClear, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-        box.addView(scroll)
-        box.addView(row)
-
-        android.app.AlertDialog.Builder(this)
-            .setTitle("Logs de enlace CarPlay ↔ LilyXM7")
-            .setView(box)
-            .setPositiveButton("Reconectar") { _, _ -> link?.reconnect() }
-            .setNegativeButton("Cerrar", null)
-            .show()
+        dlg.setOnDismissListener { liveHandler.removeCallbacks(liveTicker) }
+        dlg.show()
+        liveHandler.postDelayed(liveTicker, 1000L)
     }
 
     private fun finishUtterance(id: String?) {
@@ -3100,6 +3245,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        carplayLink?.sendMemory()
         if (level >= TRIM_MEMORY_RUNNING_MODERATE) {
             factsByTrack.evictAll()
             lastFactIndex.evictAll()
@@ -3385,6 +3531,47 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
         } catch (error: Exception) {
             MonLogger.e(TAG, "No se pudo descargar la pista", error)
             sayDownloadStatus("No pude guardar esa pista. Prueba con otra versión.")
+        }
+    }
+
+    private val aliceFetches = HashSet<String>()
+
+    /**
+     * Alice acaba de subir [title] a Drive: bajarla y avisarle. La app de Drive sube en segundo plano,
+     * así que el archivo puede tardar en aparecer en la carpeta pública; se revisa por unos 4 minutos.
+     */
+    private fun fetchForAlice(title: String) {
+        if (!aliceFetches.add(title)) return
+        lifecycleScope.launch {
+            try {
+                if (::dialogueBox.isInitialized) dialogueBox.startDialogue(listOf("Bajando «$title» de Drive..."))
+                var lastError: Exception? = null
+                for (attempt in 0 until 12) {
+                    if (attempt > 0) delay(20_000L)
+                    try {
+                        val track = withContext(Dispatchers.IO) {
+                            musicDownloads.search(title).firstOrNull()?.let { musicDownloads.download(it) }
+                        }
+                        lastError = null
+                        if (track != null) {
+                            viewModel.music.addDownload(track)
+                            carplayLink?.sendDriveDone(viewModel.music.positionOf(track), track.title, title)
+                            return@launch
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        lastError = error
+                        MonLogger.e(TAG, "No se pudo bajar la pista que pidió Alice", error)
+                    }
+                }
+                carplayLink?.sendDriveFail(
+                    title,
+                    if (lastError != null) "Falló la conexión con Drive." else "No aparece en la carpeta pública de música."
+                )
+            } finally {
+                aliceFetches.remove(title)
+            }
         }
     }
 

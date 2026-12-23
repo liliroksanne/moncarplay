@@ -29,6 +29,8 @@ internal class EmojiRainOverlayView(context: Context) : View(context) {
         var maxLifeMs: Long
     )
 
+    /** 1 = todos; menos cuando el estéreo anda corto de memoria. */
+    var share = 1f
     private val particles = mutableListOf<Particle>()
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER
@@ -53,7 +55,7 @@ internal class EmojiRainOverlayView(context: Context) : View(context) {
             "EXPLOSION", "BURST" -> 22
             "SPIRAL", "VORTEX" -> 20
             else -> 18
-        }
+        }.let { (it * share).toInt().coerceAtLeast(4) }
 
         if (particles.size > 36) {
             particles.subList(0, particles.size - 18).clear()

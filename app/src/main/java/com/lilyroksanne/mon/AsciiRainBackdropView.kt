@@ -20,7 +20,7 @@ import kotlin.random.Random
  *   1) Foto en ASCII a PANTALLA COMPLETA (center-crop, auto-contraste nÃ­tido, revelÃ¡ndose poco a poco)
  *   2) Disco de Vinilo ASCII girando y rebotando en modo ping-pong.
  */
-class AsciiRainBackdropView(context: Context) : View(context) {
+internal class AsciiRainBackdropView(context: Context) : View(context) {
 
     private data class Drop(
         var x: Float,
@@ -30,8 +30,8 @@ class AsciiRainBackdropView(context: Context) : View(context) {
         var colorVariant: Int
     )
 
-    private val idleGlyphs = arrayOf("Â·", ".", ":", "â—†", "+")
-    private val musicGlyphs = arrayOf("â™ª", "â™«", "â—†", "0", "1", "*", "+", ":")
+    private val idleGlyphs = arrayOf("·", ".", ":", "◆", "+")
+    private val musicGlyphs = arrayOf("♪", "♫", "◆", "0", "1", "*", "+", ":")
     private var asciiRamp = " .:-=+*#%@AY"
     private var noiseChars = " .:-=+*#%@01"
 
@@ -70,6 +70,8 @@ class AsciiRainBackdropView(context: Context) : View(context) {
         }
         invalidate()
     }
+    /** Cada cuánto se redibuja. Cubre toda la pantalla: a la velocidad del monitor se comía el procesador del estéreo. */
+    var frameMs = 66L
     private val drops = mutableListOf<Drop>()
     private val rng = Random(42)
 
@@ -95,7 +97,11 @@ class AsciiRainBackdropView(context: Context) : View(context) {
     private var fullRows = 0
     private var fullRowBuf = CharArray(0)
 
-    private var sceneStep = 0 // par = pantalla completa, impar = vinilo ping-pong
+    /** Una galería así de larga son cuadros de un video: van más rápido y casi sin vinilo. */
+    private fun isVideo(photos: Int) = photos > 7
+    private fun isVinylStep(photos: Int) = if (isVideo(photos)) sceneStep % 5 == 4 else sceneStep % 2 == 1
+
+    private var sceneStep = 0 // ver isVinylStep: pantalla completa o vinilo ping-pong
     private var activePhotoIdx = 0
     private var lastSceneSwitchMs = 0L
     private var coverRevealStartMs = 0L
@@ -139,8 +145,16 @@ class AsciiRainBackdropView(context: Context) : View(context) {
         paint.textSize = 13f * resources.displayMetrics.density
     }
 
-    fun setThemeDark(dark: Boolean) {
-        isDark = dark
+    override fun onVisibilityAggregated(isVisible: Boolean) {
+        super.onVisibilityAggregated(isVisible)
+        if (isVisible) invalidate()
+    }
+
+    private var tints = intArrayOf(0, 0, 0)
+
+    fun setPalette(p: MonPalette) {
+        isDark = p.dark
+        tints = intArrayOf(p.hot, p.accent, p.avatar)
         invalidate()
     }
 
@@ -310,26 +324,26 @@ class AsciiRainBackdropView(context: Context) : View(context) {
         if (w <= 0f || h <= 0f) return
 
         val now = System.nanoTime()
-        val dt = ((now - lastFrameNs) / 1_000_000_000f).coerceIn(0.005f, 0.05f)
+        val dt = ((now - lastFrameNs) / 1_000_000_000f).coerceIn(0.005f, 0.25f)
         lastFrameNs = now
         val nowMs = SystemClock.elapsedRealtime()
 
-        val magentaTint = Color.parseColor(if (isDark) "#FF2A6D" else "#D91B5C")
+        val magentaTint = tints[0]
         val fGrids = fullGrids
         val vGrids = vinylGrids
         val hasAlbum = fGrids.isNotEmpty() && vGrids.isNotEmpty()
 
-        if (hasAlbum && nowMs - lastSceneSwitchMs >= 7_000L) {
+        if (hasAlbum && nowMs - lastSceneSwitchMs >= (if (isVideo(fGrids.size)) 4_000L else 7_000L)) {
             lastSceneSwitchMs = nowMs
             sceneStep++
-            if (sceneStep % 2 == 0) {
+            if (!isVinylStep(fGrids.size)) {
                 activePhotoIdx = (activePhotoIdx + 1) % fGrids.size
                 coverRevealStartMs = nowMs
             }
         }
 
-        val showFullScreenScene = hasAlbum && (sceneStep % 2 == 0) && fullCols > 0 && fullRows > 0 && fullRowBuf.size >= fullCols
-        val showVinylScene = hasAlbum && (sceneStep % 2 == 1)
+        val showFullScreenScene = hasAlbum && !isVinylStep(fGrids.size) && fullCols > 0 && fullRows > 0 && fullRowBuf.size >= fullCols
+        val showVinylScene = hasAlbum && isVinylStep(fGrids.size)
 
         if (showFullScreenScene) {
             // Escena A: Foto del álbum/artista en ASCII cubriendo TODA la pantalla vertical/horizontal sin dejar bordes vacíos
@@ -421,17 +435,10 @@ class AsciiRainBackdropView(context: Context) : View(context) {
         // PartÃ­culas ASCII sutiles cayendo
         if (drops.isNotEmpty()) {
             val alpha = if (playing) (if (isDark) 58 else 38) else (if (isDark) 30 else 22)
-            val c1 = Color.parseColor(if (isDark) "#FF2A6D" else "#E01E63")
-            val c2 = Color.parseColor(if (isDark) "#2DE2E6" else "#0097A7")
-            val c3 = Color.parseColor(if (isDark) "#FF69B4" else "#9C27B0")
             val glyphs = if (playing) musicGlyphs else idleGlyphs
 
             for (d in drops) {
-                val baseColor = when (d.colorVariant) {
-                    0 -> c1
-                    1 -> c2
-                    else -> c3
-                }
+                val baseColor = tints[d.colorVariant]
                 paint.color = Color.argb(alpha, Color.red(baseColor), Color.green(baseColor), Color.blue(baseColor))
                 val ch = glyphs[d.glyphIdx % glyphs.size]
                 canvas.drawText(ch, d.x, d.y, paint)
@@ -461,7 +468,7 @@ class AsciiRainBackdropView(context: Context) : View(context) {
                 canvas.drawText(if (i % 2 == 0) "/" else "|", rx, ry, paint)
             }
         }
-        postInvalidateOnAnimation()
+        if (isShown) postInvalidateDelayed(frameMs)
     }
 }
 

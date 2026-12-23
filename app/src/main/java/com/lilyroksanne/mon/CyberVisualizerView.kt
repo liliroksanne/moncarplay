@@ -1,25 +1,22 @@
 package com.lilyroksanne.mon
 
-import android.Manifest
 import android.content.Context
-import android.content.pm.PackageManager
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
-import android.media.audiofx.Visualizer
 import android.os.Handler
 import android.os.Looper
 import android.view.View
-import androidx.core.content.ContextCompat
-import kotlin.math.abs
 import kotlin.math.sin
 
-/** Renders a compact frequency spectrum only while playback or its decay is visible. */
+/**
+ * Barras de adorno mientras Mon está sola. No analiza el audio: las frecuencias de verdad las saca el celular
+ * y, con él enlazado, las barras se ven allá.
+ */
 internal class CyberVisualizerView(context: Context, private val limitedMemory: Boolean) : View(context) {
 
     private val barCount = if (limitedMemory) 8 else 12
     private val levels = FloatArray(barCount)
-    private val targets = FloatArray(barCount)
     private val peaks = FloatArray(barCount)
 
     private val density = context.resources.displayMetrics.density
@@ -33,11 +30,6 @@ internal class CyberVisualizerView(context: Context, private val limitedMemory: 
         strokeWidth = density
     }
 
-    private var visualizer: Visualizer? = null
-    private var attachedSessionId: Int = 0
-    private var audioSessionId = 0
-    private var hasRealFft = false
-    var onAudioBands: ((bass: Float, mid: Float, high: Float) -> Unit)? = null
     private var isPlaying = false
     private var isVisibleActive = false
     private var isLoopScheduled = false
@@ -53,18 +45,14 @@ internal class CyberVisualizerView(context: Context, private val limitedMemory: 
                 return
             }
             var stillMoving = false
-            if (isPlaying && !hasRealFft) phase += 0.34f
+            if (isPlaying) phase += 0.34f
 
             for (i in 0 until barCount) {
                 val target = if (isPlaying) {
-                    if (hasRealFft) {
-                        targets[i]
-                    } else {
-                        val w1 = (sin(phase * 1.2f + i * 0.65f) + 1f) * 0.35f
-                        val w2 = (sin(phase * 2.3f - i * 0.85f) + 1f) * 0.20f
-                        val weight = if (i < 4) 0.22f else if (i < 8) 0.12f else 0.05f
-                        (w1 + w2 + weight).coerceIn(0.08f, 0.94f)
-                    }
+                    val w1 = (sin(phase * 1.2f + i * 0.65f) + 1f) * 0.35f
+                    val w2 = (sin(phase * 2.3f - i * 0.85f) + 1f) * 0.20f
+                    val weight = if (i < 4) 0.22f else if (i < 8) 0.12f else 0.05f
+                    (w1 + w2 + weight).coerceIn(0.08f, 0.94f)
                 } else {
                     0f
                 }
@@ -90,102 +78,15 @@ internal class CyberVisualizerView(context: Context, private val limitedMemory: 
         }
     }
 
-    fun updateAudioState(playing: Boolean, audioSessionId: Int) {
-        val stateChanged = isPlaying != playing || this.audioSessionId != audioSessionId
+    fun updateAudioState(playing: Boolean) {
         isPlaying = playing
-        this.audioSessionId = audioSessionId
-
-        if (isVisibleActive && playing && audioSessionId > 0) {
-            if (attachedSessionId != audioSessionId || (stateChanged && visualizer == null)) {
-                attachVisualizer(audioSessionId)
-            } else {
-                runCatching { if (visualizer?.enabled == false) visualizer?.enabled = true }
-            }
-        } else {
-            if (limitedMemory) releaseVisualizer()
-            else runCatching { if (visualizer?.enabled == true) visualizer?.enabled = false }
-            if (!playing) {
-                hasRealFft = false
-                targets.fill(0f)
-            }
-        }
-
-        if (stateChanged && isVisibleActive && !isLoopScheduled) {
-            isLoopScheduled = true
-            handler.post(tickRunnable)
-        }
+        if (isVisibleActive && playing) schedule()
     }
 
-    private fun attachVisualizer(sessionId: Int) {
-        releaseVisualizer()
-        attachedSessionId = sessionId
-        hasRealFft = false
-
-        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
-            != PackageManager.PERMISSION_GRANTED
-        ) {
-            return
-        }
-
-        try {
-            val range = Visualizer.getCaptureSizeRange()
-            val captureSize = (if (limitedMemory) range[0] else 128).coerceIn(range[0], range[1])
-            val vis = Visualizer(sessionId)
-            visualizer = vis
-            vis.apply {
-                this.captureSize = captureSize
-                setDataCaptureListener(
-                    object : Visualizer.OnDataCaptureListener {
-                        override fun onWaveFormDataCapture(v: Visualizer?, waveform: ByteArray?, samplingRate: Int) {}
-                        override fun onFftDataCapture(v: Visualizer?, fft: ByteArray?, samplingRate: Int) {
-                            if (v !== visualizer || fft == null || fft.size < 4 || !isPlaying || !isVisibleActive) return
-                            processFftFast(fft)
-                        }
-                    },
-                    minOf(Visualizer.getMaxCaptureRate(), (1_000_000L / frameDelayMs).toInt()),
-                    false,
-                    true
-                )
-                enabled = true
-            }
-
-        } catch (_: Exception) {
-            releaseVisualizer()
-            attachedSessionId = sessionId
-        }
-    }
-
-    private fun processFftFast(fft: ByteArray) {
-        val bins = fft.size shr 1
-        if (bins <= 2) return
-        val usable = bins - 1
-        for (band in 0 until barCount) {
-            val startBin = (1 + (usable * band * band) / (barCount * barCount)).coerceIn(1, bins - 1)
-            val endBin = (1 + (usable * (band + 1) * (band + 1)) / (barCount * barCount)).coerceIn(startBin, bins - 1)
-            var peakMag = 0
-            for (k in startBin..endBin) {
-                val idx = k shl 1
-                val mag = abs(fft[idx].toInt()) + abs(fft[idx + 1].toInt())
-                if (mag > peakMag) peakMag = mag
-            }
-            // Fast linear+gain scaling (zero sqrt/log)
-            val gain = 1.0f + band * 0.14f
-            targets[band] = ((peakMag * gain) / 72f).coerceIn(0f, 1f)
-        }
-        hasRealFft = true
-        onAudioBands?.let { cb ->
-            val third = (barCount / 3).coerceAtLeast(1)
-            var b = 0f; var m = 0f; var h = 0f
-            for (i in 0 until barCount) {
-                when {
-                    i < third -> b += targets[i]
-                    i < third * 2 -> m += targets[i]
-                    else -> h += targets[i]
-                }
-            }
-            val highCnt = (barCount - third * 2).coerceAtLeast(1)
-            post { cb((b / third).coerceIn(0f, 1f), (m / third).coerceIn(0f, 1f), (h / highCnt).coerceIn(0f, 1f)) }
-        }
+    private fun schedule() {
+        if (isLoopScheduled) return
+        isLoopScheduled = true
+        handler.post(tickRunnable)
     }
 
     fun setActive(active: Boolean) {
@@ -193,24 +94,8 @@ internal class CyberVisualizerView(context: Context, private val limitedMemory: 
         if (!active) {
             isLoopScheduled = false
             handler.removeCallbacks(tickRunnable)
-            releaseVisualizer()
         } else if (isPlaying) {
-            if (audioSessionId > 0 && visualizer == null) attachVisualizer(audioSessionId)
-            if (!isLoopScheduled) {
-                isLoopScheduled = true
-                handler.post(tickRunnable)
-            }
-        }
-    }
-
-    fun releaseVisualizer() {
-        val vis = visualizer
-        visualizer = null
-        attachedSessionId = 0
-        hasRealFft = false
-        if (vis != null) {
-            runCatching { vis.enabled = false }
-            runCatching { vis.release() }
+            schedule()
         }
     }
 
@@ -262,6 +147,6 @@ internal class CyberVisualizerView(context: Context, private val limitedMemory: 
         super.onDetachedFromWindow()
         isLoopScheduled = false
         handler.removeCallbacks(tickRunnable)
-        releaseVisualizer()
+        setActive(false)
     }
 }

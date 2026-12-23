@@ -202,4 +202,10 @@ object MonLogger {
         }
         writeToFile("ERROR", className, message, throwable)
     }
+
+    fun clearAllDiskLogs(context: Context) {
+        val baseDir = context.getExternalFilesDir("Logs") ?: File(context.filesDir, "Logs")
+        runCatching { baseDir.deleteRecursively() }
+        logFile = null
+    }
 }

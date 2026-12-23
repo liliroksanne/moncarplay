@@ -89,10 +89,6 @@ internal class Mp3Panel(
     private val statusHeader = CyberStatusHeader(context)
     private val visualizer = CyberVisualizerView(context, limitedMemory)
 
-    fun setOnAudioBands(cb: ((bass: Float, mid: Float, high: Float) -> Unit)?) {
-        visualizer.onAudioBands = cb
-    }
-
     private val factButton = cyberButton("DATO", "Buscar un dato de la rola", neonCyan, onFactTap)
     private val equalizerButton = cyberButton("EQ", "Abrir ecualizador", neonCyan, ::showEqualizer)
     private val shuffleButton = cyberButton("ALEATORIO", "Activar aleatorio", neonPurple) { music.toggleShuffle() }
@@ -358,6 +354,8 @@ internal class Mp3Panel(
 
     fun applyResponsiveLayout(panelWidthDp: Int, panelHeightDp: Int, isLandscape: Boolean) {
         val compact = panelHeightDp < 455 || panelWidthDp < 305
+        // Lo ancho menos los márgenes del panel y de la tarjeta.
+        statusHeader.fitClock(panelWidthDp - if (compact) 30 else 40, panelHeightDp)
         if (lastLandscape != isLandscape) {
             lastLandscape = isLandscape
             rightBorderLine.layoutParams = if (isLandscape) {
@@ -710,7 +708,7 @@ internal class Mp3Panel(
         } else {
             visualizer.visibility = View.VISIBLE
             visualizer.setActive(panelActive)
-            visualizer.updateAudioState(music.isActive, music.audioSessionId)
+            visualizer.updateAudioState(music.isActive)
         }
         factButton.isEnabled = music.currentUri != null
         equalizerButton.text = if (music.eqPreset == MusicEqPreset.FLAT) "EQ" else "EQ · ON"
@@ -762,20 +760,23 @@ internal class Mp3Panel(
         } else {
             visualizer.visibility = View.VISIBLE
             visualizer.setActive(panelActive)
-            visualizer.updateAudioState(music.isActive, music.audioSessionId)
+            visualizer.updateAudioState(music.isActive)
         }
     }
 
-    fun setHldTheme(isDark: Boolean) {
-        val bg = Color.parseColor(if (isDark) "#580D0A1A" else "#68F2EFFA")
-        val card = Color.parseColor(if (isDark) "#141028" else "#FFFFFF")
-        val border = Color.parseColor(if (isDark) "#2C244F" else "#CFC6E6")
-        val text = Color.parseColor(if (isDark) "#F0EDFF" else "#19142C")
-        val muted = Color.parseColor(if (isDark) "#8A82B0" else "#625A85")
-        val accent = Color.parseColor(if (isDark) "#2DE2E6" else "#0097A7")
+    fun setClockNote(why: String?) = statusHeader.setClockNote(why)
+
+    fun setPalette(p: MonPalette) {
+        val isDark = p.dark
+        val bg = (p.bg and 0xFFFFFF) or ((if (isDark) 0x58 else 0x68) shl 24)
+        val card = p.card
+        val border = p.border
+        val text = p.text
+        val muted = p.muted
+        val accent = p.accent
 
         setBackgroundColor(bg)
-        statusHeader.setHldTheme(isDark)
+        statusHeader.setPalette(p)
         coverView.alpha = if (isDark) 0.42f else 0.14f
         rightBorderLine.setBackgroundColor(border)
         track.setTextColor(text)

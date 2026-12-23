@@ -182,6 +182,11 @@ internal class LocalMp3Player(
         return true
     }
 
+    fun positionOf(download: MusicDownloads.SavedTrack): Int {
+        val uri = Uri.fromFile(download.file)
+        return library.indexOfFirst { it.uri == uri }
+    }
+
     fun entries(genre: String?): List<LibraryEntry> = library.mapIndexedNotNull { position, track ->
         if (genre == null || track.genre == genre) LibraryEntry(position, track.title, track.genre)
         else null
@@ -254,8 +259,16 @@ internal class LocalMp3Player(
         }.getOrDefault(false)
     }
 
+    private val speechWatchdogRunnable = Runnable {
+        if (speechDucking) {
+            resumeAfterSpeech()
+        }
+    }
+
     fun pauseForSpeech() {
+        duckWatchdogHandler.removeCallbacks(speechWatchdogRunnable)
         speechDucking = true
+        duckWatchdogHandler.postDelayed(speechWatchdogRunnable, 25_000L)
         if (playWhenReady) {
             pausedForSpeech = true
             playWhenReady = false
@@ -265,6 +278,7 @@ internal class LocalMp3Player(
     }
 
     fun resumeAfterSpeech() {
+        duckWatchdogHandler.removeCallbacks(speechWatchdogRunnable)
         speechDucking = false
         if (pausedForSpeech) {
             pausedForSpeech = false

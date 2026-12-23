@@ -15,7 +15,10 @@ import android.net.wifi.WifiManager
 import android.os.BatteryManager
 import android.os.Handler
 import android.os.Looper
+import android.text.SpannableString
 import android.text.TextUtils
+import android.text.style.RelativeSizeSpan
+import android.util.TypedValue
 import android.widget.LinearLayout
 import android.widget.TextView
 import java.text.SimpleDateFormat
@@ -24,7 +27,7 @@ import java.util.Locale
 
 /**
  * Cyberpunk Linux-console system header placed at the top of the left panel.
- * Features a large, easy-to-read clock and Linux date, plus live Wi-Fi, Bluetooth,
+ * The clock shows the phone's time (see [ClockSync]). Features a large, easy-to-read clock and Linux date, plus live Wi-Fi, Bluetooth,
  * volume, battery/RAM telemetry sampled at a low frequency to save CarPlay CPU/RAM.
  */
 internal class CyberStatusHeader(context: Context) : LinearLayout(context) {
@@ -32,7 +35,7 @@ internal class CyberStatusHeader(context: Context) : LinearLayout(context) {
     private val handler = Handler(Looper.getMainLooper())
     private val esMxLocale = Locale("es", "MX")
     private val clockFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
-    private val dateFormat = SimpleDateFormat("EEE dd MMM yyyy", esMxLocale)
+    private val dateFormat = SimpleDateFormat("EEE d MMM yyyy", esMxLocale)
     private val batteryFilter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
     private val dateBuf = Date()
     private val memInfo = ActivityManager.MemoryInfo()
@@ -44,6 +47,11 @@ internal class CyberStatusHeader(context: Context) : LinearLayout(context) {
     private val tvClock: TextView
     private val tvDate: TextView
     private val tvTelemetry: TextView
+    private val clockNote = TextView(context).apply {
+        typeface = Typeface.MONOSPACE
+        maxLines = 2
+        visibility = GONE
+    }
     private val tvLockHint: TextView
 
     private var active = false
@@ -113,6 +121,7 @@ internal class CyberStatusHeader(context: Context) : LinearLayout(context) {
                 topMargin = dp(2)
             }
         )
+        addView(clockNote)
         addView(
             tvTelemetry,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
@@ -125,29 +134,41 @@ internal class CyberStatusHeader(context: Context) : LinearLayout(context) {
         updateTelemetry()
     }
 
-    fun setHldTheme(isDark: Boolean) {
+    /** El reloj ocupa todo lo ancho del panel, sin pasarse de una parte del alto para no empujar los botones. */
+    fun fitClock(widthDp: Int, panelHeightDp: Int) {
+        val clock = (widthDp / 3.9f).coerceAtMost(panelHeightDp * 0.12f).coerceIn(32f, 84f)
+        tvClock.setTextSize(TypedValue.COMPLEX_UNIT_DIP, clock)
+        tvDate.setTextSize(TypedValue.COMPLEX_UNIT_DIP, (widthDp / 9.4f).coerceAtMost(clock * 0.5f).coerceAtLeast(16f))
+        clockNote.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+    }
+
+    /** Dice por qué el reloj del estéreo no quedó igual; aquí de todos modos se ve la hora del celular. */
+    fun setClockNote(why: String?) {
+        clockNote.text = why?.let { "hora de tu cel · $it" }
+        clockNote.visibility = if (why == null) GONE else VISIBLE
+        lastDateMinute = -1L
+        updateClock()
+    }
+
+    fun setPalette(p: MonPalette) {
         background = GradientDrawable().apply {
-            setColor(Color.parseColor(if (isDark) "#141028" else "#FFFFFF"))
-            setStroke(dp(1), Color.parseColor(if (isDark) "#2C244F" else "#CFC6E6"))
-            cornerRadius = 0f
+            setColor(p.card)
+            setStroke(dp(1), p.border)
         }
-        tvClock.setTextColor(Color.parseColor(if (isDark) "#00F0FF" else "#007B8A"))
-        tvDate.setTextColor(Color.parseColor(if (isDark) "#39FF14" else "#0A9C6D"))
-        tvTelemetry.setTextColor(Color.parseColor(if (isDark) "#A82D6C" else "#8F265C"))
-        tvLockHint.setTextColor(Color.parseColor(if (isDark) "#FFB800" else "#A66300"))
+        tvClock.setTextColor(p.accent)
+        tvDate.setTextColor(p.text)
+        tvTelemetry.setTextColor(p.avatar)
+        clockNote.setTextColor(p.muted)
+        tvLockHint.setTextColor(Color.parseColor(if (p.dark) "#FFB800" else "#A66300"))
     }
 
     fun setCompact(compact: Boolean) {
         if (compact) {
             setPadding(dp(6), dp(4), dp(6), dp(4))
-            tvClock.textSize = 19f
-            tvDate.textSize = 11f
             tvTelemetry.textSize = 9.5f
             tvLockHint.textSize = 9.5f
         } else {
             setPadding(dp(8), dp(6), dp(8), dp(6))
-            tvClock.textSize = 26f
-            tvDate.textSize = 13.5f
             tvTelemetry.textSize = 10.5f
             tvLockHint.textSize = 10.5f
         }
@@ -176,14 +197,17 @@ internal class CyberStatusHeader(context: Context) : LinearLayout(context) {
     }
 
     private fun updateClock() {
-        val now = System.currentTimeMillis()
+        val now = ClockSync.now()
         dateBuf.time = now
-        tvClock.text = clockFormat.format(dateBuf)
         val minuteBucket = now / 60_000L
         if (minuteBucket != lastDateMinute) {
             lastDateMinute = minuteBucket
-            tvDate.text = "mon@carplay:~$ ${dateFormat.format(dateBuf).uppercase(esMxLocale)}"
+            val zone = ClockSync.zone()
+            clockFormat.timeZone = zone
+            dateFormat.timeZone = zone
+            tvDate.text = dateFormat.format(dateBuf).replace(".", "").uppercase(esMxLocale)
         }
+        tvClock.text = SpannableString(clockFormat.format(dateBuf)).apply { setSpan(RelativeSizeSpan(0.42f), 5, 8, 0) }
     }
 
     private fun updateTelemetry() {
