@@ -49,7 +49,7 @@ internal class MusicDownloads(private val context: Context, private val network:
             report.searching()
             MonLogger.i("DriveMusic", "Consultando carpeta pública")
             val allFiles = listFiles()
-            val files = allFiles.filter { savedTrack(FILE_PREFIX + it.id) == null }
+            val files = allFiles.filter { savedTrack(FILE_PREFIX + it.id) == null && sameFromAlice(it) == null }
             report.foundSummary(allFiles.size, files.size)
             MonLogger.i("DriveMusic", "Archivos encontrados=${allFiles.size}; pendientes=${files.size}")
 
@@ -181,7 +181,7 @@ internal class MusicDownloads(private val context: Context, private val network:
         onProgress: (percent: Int?, bytes: Long) -> Unit = { _, _ -> }
     ): SavedTrack = downloadLock.withLock {
         val indexKey = FILE_PREFIX + result.id
-        savedTrack(indexKey)?.let { return@withLock it }
+        (savedTrack(indexKey) ?: sameFromAlice(result))?.let { return@withLock it }
         directory.mkdirs()
         val pending = File.createTempFile("download-", ".${result.extension}", directory)
         try {
@@ -276,6 +276,42 @@ internal class MusicDownloads(private val context: Context, private val network:
         } finally {
             pending.delete()
         }
+    }
+
+    /** Guarda la rola que Alice pasa por el Wi-Fi. Bloquea; lanza excepción si no llegó bien. */
+    fun saveFromAlice(offer: SongOffer): SavedTrack {
+        val key = ALICE_PREFIX + offer.sha
+        val saved = File(directory, "${offer.sha}.${offer.ext}")
+        fun remember(genre: String?, added: Boolean): SavedTrack {
+            val title = offer.title.take(160)
+            index.edit().putString(
+                key, JSONObject().put("file", saved.name).put("title", title).put("genre", genre.orEmpty()).toString()
+            ).apply()
+            return SavedTrack(saved, title, genre, added)
+        }
+        if (saved.isFile) {
+            SongReceiver.alreadyHave(offer)
+            return remember(readAudioGenre(saved), added = false)
+        }
+        directory.mkdirs()
+        val pending = File.createTempFile("alice-", ".${offer.ext}", directory)
+        try {
+            return SongReceiver.receive(offer, pending) {
+                val genre = readAudioGenre(pending)
+                check(pending.renameTo(saved)) { "sin espacio o sin permiso" }
+                remember(genre, added = true)
+            }
+        } finally {
+            pending.delete()
+        }
+    }
+
+    /** La misma rola que ya pasó Alice, al verla en Drive: se liga a la guardada en vez de bajarla otra vez. */
+    private fun sameFromAlice(result: Result): SavedTrack? {
+        val title = result.title.take(160)
+        val key = index.all.keys.firstOrNull { it.startsWith(ALICE_PREFIX) && savedTrack(it)?.title == title } ?: return null
+        index.edit().putString(FILE_PREFIX + result.id, index.getString(key, null)).apply()
+        return savedTrack(key)
     }
 
     private fun buildDownloadUrl(id: String, resourceKey: String?, confirm: String, uuid: String?): String =
@@ -375,8 +411,9 @@ internal class MusicDownloads(private val context: Context, private val network:
     companion object {
         const val LAST_SYNC = "lastSync"
         private const val FILE_PREFIX = "file:"
+        private const val ALICE_PREFIX = "file:alice-"
         private const val FOLDER_ID = "1tie4ifdAoqr4sF_yOsKjwvPIX59E_uV1"
-        private const val MAX_BYTES = 200L * 1024 * 1024
+        const val MAX_BYTES = 200L * 1024 * 1024
         private val ALLOWED_HOSTS = setOf(
             "drive.google.com",
             "docs.google.com",

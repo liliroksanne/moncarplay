@@ -542,6 +542,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 if (!isAiBusy && isBootComplete) respondToInput("dame un dato de la rola")
             },
             retrySync = {
+                driveCheckAsked = true
                 announceBot("Revisando Drive ahora mismo para buscar nuevas rolas, Lily.", unlockInputAfter = false)
                 DriveSyncJob.start(applicationContext, force = true)
             },
@@ -1227,21 +1228,12 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
 
                 when (state.phase) {
                     DriveSyncStatus.Phase.SEARCHING -> {
-                        if (state.runId != announcedSearchRunId) {
-                            announcedSearchRunId = state.runId
-                            announceBot(
-                                "Hola Lily, voy a buscar en Drive si hay nuevas rolas que descargar.",
-                                unlockInputAfter = false
-                            )
-                        }
+                        announcedSearchRunId = state.runId
                     }
                     DriveSyncStatus.Phase.WAITING -> {
                         if (!announcedWaitingOnce && announcedSearchRunId == -1L) {
                             announcedWaitingOnce = true
-                            announceBot(
-                                "Hola Lily, todavía no hay internet. En cuanto conecte voy a buscar si hay nuevas rolas que descargar.",
-                                unlockInputAfter = false
-                            )
+                            tellDriveNews("Todavía no hay internet. En cuanto conecte busco rolas nuevas.")
                         }
                     }
                     DriveSyncStatus.Phase.COMPLETE -> {
@@ -1255,7 +1247,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                             } else {
                                 "Ya revisé Drive, Lily. No hay rolas nuevas que descargar, todo al día."
                             }
-                            announceBot(msg, unlockInputAfter = false)
+                            tellDriveNews(msg, state.downloaded.isNotEmpty())
                         }
                     }
                     DriveSyncStatus.Phase.ERROR -> {
@@ -1267,7 +1259,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                             } else {
                                 "Lily, hubo un error al buscar rolas en Drive. Toca la barra de descarga para ver qué falló."
                             }
-                            announceBot(msg, unlockInputAfter = false)
+                            tellDriveNews(msg, state.downloaded.isNotEmpty())
                         }
                     }
                     else -> Unit
@@ -1455,6 +1447,16 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
             MonLogger.w(TAG, "No se pudo consultar el boletín: ${error.javaClass.simpleName}")
             null
         }
+
+    private var driveCheckAsked = false
+
+    /** Las revisiones automáticas no hablan: las rolas nuevas salen solo escritas. Con voz, si Lily pidió revisar. */
+    private fun tellDriveNews(text: String, worthShowing: Boolean = false) {
+        if (driveCheckAsked) {
+            driveCheckAsked = false
+            announceBot(text, unlockInputAfter = false)
+        } else if (worthShowing && ::dialogueBox.isInitialized) dialogueBox.startDialogue(listOf(text))
+    }
 
     private fun announceBot(text: String, unlockInputAfter: Boolean) {
         if (isFinishing || isDestroyed || !::dialogueBox.isInitialized) return
@@ -2232,6 +2234,7 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 applyTemporaryHldColorShift(hex, durMs)
             },
             onDriveFetch = { title -> fetchForAlice(title) },
+            onSongOffer = { offer -> receiveFromAlice(offer) },
             soloStatusProvider = {
                 val now = System.currentTimeMillis()
                 val sec = if (aloneSinceMs > 0L) ((now - aloneSinceMs) / 1000L).coerceAtLeast(0L) else 0L
@@ -3571,6 +3574,21 @@ class Skull : AppCompatActivity(), TextToSpeech.OnInitListener {
                 )
             } finally {
                 aliceFetches.remove(title)
+            }
+        }
+    }
+
+    /** Alice pasa la rola por el Wi-Fi. Si falla, ella misma pide que se baje de Drive. */
+    private fun receiveFromAlice(offer: SongOffer) {
+        lifecycleScope.launch {
+            try {
+                val track = withContext(Dispatchers.IO) { musicDownloads.saveFromAlice(offer) }
+                viewModel.music.addDownload(track)
+                carplayLink?.sendDriveDone(viewModel.music.positionOf(track), track.title, offer.title)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                MonLogger.e(TAG, "No llegó la pista que pasó Alice", error)
             }
         }
     }

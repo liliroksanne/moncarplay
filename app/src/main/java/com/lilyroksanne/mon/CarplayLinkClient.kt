@@ -75,13 +75,14 @@ internal class CarplayLinkClient(
     private val onTurboVisual: (Boolean) -> Unit = {},
     private val onKaraokeSabotage: (String) -> Unit = {},
     private val onDriveFetch: (title: String) -> Unit = {},
+    private val onSongOffer: (SongOffer) -> Unit = {},
     private val soloStatusProvider: () -> String = { "0|0|ninguno" }
 ) {
     companion object {
         const val PORT = 8790
         private const val TAG = "CarplayLinkClient"
         private const val HOTSPOT_PREFIX = "S25 Ultra"
-        private const val ABILITIES = "VOICE2,TIME,LOAD,BANDS,PALETTE"
+        private const val ABILITIES = "VOICE2,TIME,LOAD,BANDS,PALETTE,SONG"
     }
 
     private val wavPlayer = RemoteWavPlayer(context) { msg -> addLog(msg) }
@@ -690,6 +691,12 @@ internal class CarplayLinkClient(
                 val title = line.substringAfter("|").trim()
                 addLog("DRIVE_FETCH <- $title")
                 if (title.isNotEmpty()) mainHandler.post { onDriveFetch(title) }
+            }
+            line.startsWith("SONG_SEND|") -> {
+                val host = socket?.inetAddress?.hostAddress
+                val offer = host?.let { SongOffer.parse(it, line.substringAfter("|")) }
+                addLog("SONG_SEND <- ${offer?.title ?: "no se entendió"}")
+                if (offer != null) mainHandler.post { onSongOffer(offer) }
             }
             line == "PING" -> {
                 thread(name = "SendPong") { sendLine("PONG") }
