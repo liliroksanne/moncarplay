@@ -10,6 +10,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.AttributeSet
 import android.view.View
+import kotlin.math.max
 import kotlin.math.abs
 
 /**
@@ -53,6 +54,8 @@ class MatrixSkullView @JvmOverloads constructor(
     // Zoom y paneo suave random de cÃ¡mara (izquierda <-> derecha, zoom in/out sutil)
     private var manualZoom: Float = 0f
     private var shot = AvatarFraming.Shot.FULL
+    private var closeInRow = 0
+    private var shotSpeed = 0.055f
     private var smoothZoom: Float = 1.0f
     private var panSide: Float = 0f
     private var smoothPanX: Float = 0f
@@ -648,9 +651,11 @@ class MatrixSkullView @JvmOverloads constructor(
         val frameBlend = ((currentTime - lastGifTickMs).toFloat() / effectiveDelayMs.coerceAtLeast(1L)).coerceIn(0f, 1f)
         val useGhostBlend = !light && clip.frameCount <= 12 && trailFrames.isNotEmpty()
 
-        // La mayor parte del tiempo se ve de cuerpo completo; los acercamientos son cortos y nunca dos seguidos.
+        // La cámara no se queda quieta: se acerca, se aleja y a veces lo hace de golpe.
         if (currentTime >= nextCamShiftMs) {
-            shot = AvatarFraming.nextShot(shot, talking, nextFloat())
+            shot = AvatarFraming.nextShot(shot, closeInRow, talking, nextFloat())
+            closeInRow = if (shot.close) closeInRow + 1 else 0
+            shotSpeed = if (nextFloat() < 0.45f) 0.17f else 0.055f
             val hold = shot.holdMs
             nextCamShiftMs = currentTime + hold.first + nextBounded((hold.last - hold.first).toInt())
             panSide = nextFloat() * 2f - 1f
@@ -660,7 +665,7 @@ class MatrixSkullView @JvmOverloads constructor(
             clip.category == "face" -> 1f // El gif ya es un acercamiento.
             else -> AvatarFraming.zoomOf(shot, manualZoom)
         }
-        val zoomLerp = if (transitionFromLines != null) 0.09f else 0.045f
+        val zoomLerp = if (transitionFromLines != null) max(0.09f, shotSpeed) else shotSpeed
         smoothZoom += (targetZoom - smoothZoom) * zoomLerp
 
         // Glitch ocasional estilo CarPlay (de vez en cuando cada ~15-24s por ~1.4s)
@@ -726,11 +731,13 @@ class MatrixSkullView @JvmOverloads constructor(
 
         canvas.save()
         canvas.clipRect(0f, 0f, width.toFloat(), height.toFloat()) // De cerca, las piernas siguen por detrás de las barras.
-        canvas.translate(smoothPanX, 0f)
-        if (smoothZoom > 1.01f) {
-            // Se acerca hacia la cabeza, sin cortarla.
-            canvas.scale(smoothZoom, smoothZoom, width * 0.5f, originY + body.top * clip.rows * layout.cellH)
-        }
+        val camera = AvatarFraming.camera(
+            smoothZoom, originX + body.headX * clip.cols * layout.cellW, originY + body.top * clip.rows * layout.cellH,
+            originY + body.bottom * clip.rows * layout.cellH, width.toFloat(), usableH
+        )
+        // De cerca manda la cabeza; de lejos se puede pasear a los lados.
+        canvas.translate(camera.dx + smoothPanX * (2f - smoothZoom).coerceIn(0f, 1f), camera.dy)
+        canvas.scale(camera.scale, camera.scale)
 
         val useFreqPulse = dancePlaying && hasAudioEnergy && currentTime < freqColorUntilMs
         paintSkull.color = if (useFreqPulse) {
